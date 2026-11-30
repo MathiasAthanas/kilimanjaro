@@ -142,6 +142,15 @@ export class UploadController implements OnModuleInit {
     })) });
   }
 
+  /** Delete an archived E-File from both persistent metadata and disk. */
+  @Delete('archive/:id')
+  @Roles('SYSTEM_ADMIN', 'MANAGER')
+  async deleteEFile(@Param('id') id: string, @CurrentUser() user: GatewayUser) {
+    const record = this.store.get<OperationRecord>('files', id);
+    if (!record || !this.isEFileRecord(record)) throw new NotFoundException('Archived file not found');
+    return this.deleteStoredFile(record, user, 'EFILE_DELETED');
+  }
+
   /** Serve a stored file — streams the actual bytes */
   @Get(':id/serve')
   @Roles('SYSTEM_ADMIN', 'PRINCIPAL', 'FINANCE', 'HEAD_OF_FINANCE', 'HEAD_OF_DEPARTMENT', 'TEACHER', 'ACADEMIC_QA', 'PARENT', 'STUDENT')
@@ -169,14 +178,21 @@ export class UploadController implements OnModuleInit {
   async deleteFile(@Param('id') id: string, @CurrentUser() user: GatewayUser) {
     const record = this.store.get<OperationRecord>('files', id);
     if (!record) throw new NotFoundException('File not found');
+    if (user.role === 'MANAGER' && !this.isEFileRecord(record)) {
+      throw new ForbiddenException('Managers may only delete files from the E-File Archive');
+    }
+    return this.deleteStoredFile(record, user, 'FILE_DELETED');
+  }
+
+  private async deleteStoredFile(record: OperationRecord, user: GatewayUser, action: string) {
     this.assertSchoolAccess(record, user);
     const storageKey = String(record.storageKey ?? '');
     if (storageKey.startsWith('disk://')) {
       const fp = path.join(UPLOAD_DIR, storageKey.slice(7));
       if (existsSync(fp)) await unlink(fp);
     }
-    this.store.remove('files', id);
-    this.store.appendAudit({ action: 'FILE_DELETED', entityType: 'FileObject', entityId: id, beforeJson: record }, user);
+    this.store.remove('files', record.id);
+    this.store.appendAudit({ action, entityType: 'FileObject', entityId: record.id, beforeJson: record }, user);
     return this.ui.envelope({ deleted: true });
   }
 
