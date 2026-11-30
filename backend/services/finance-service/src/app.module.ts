@@ -31,6 +31,7 @@ import { DefaulterContactsModule } from './defaulter-contacts/defaulter-contacts
 import { DashboardModule } from './dashboard/dashboard.module';
 import { NumberSequenceService } from './common/helpers/number-sequence.service';
 import { validateEnv } from './config/env.validation';
+import { BankAccountsModule } from './bank-accounts/bank-accounts.module';
 
 @Module({
   imports: [
@@ -66,6 +67,7 @@ import { validateEnv } from './config/env.validation';
     InternalModule,
     JobsModule,
     DashboardModule,
+    BankAccountsModule,
   ],
   providers: [
     RabbitMqConsumer,

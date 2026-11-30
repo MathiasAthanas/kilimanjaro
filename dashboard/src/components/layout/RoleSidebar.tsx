@@ -15,6 +15,7 @@ import {
   HandCoins,
   ReceiptText,
   FileText,
+  FileArchive,
   FileSpreadsheet,
   GraduationCap,
   Landmark,
@@ -65,6 +66,13 @@ const teacherSections: SidebarSection[] = [
     items: [
       { to: '/teacher/classes',  icon: Users,  label: 'My Classes',       end: true },
       { to: '/teacher/syllabus', icon: Target, label: 'Syllabus Tracker', end: true },
+    ],
+  },
+  {
+    title: 'Teaching Records',
+    items: [
+      { to: '/teacher/plans', icon: BookOpen, label: 'Lesson Plans', end: true },
+      { to: '/teacher/logbook', icon: FileText, label: 'Subject Logbook', end: true },
     ],
   },
   {
@@ -271,6 +279,13 @@ const financeSections: SidebarSection[] = [
       { to: '/finance/fund-requests', icon: HandCoins,   label: 'Fund Requests', end: true },
       { to: '/finance/expenses',      icon: ReceiptText, label: 'Expenditure',   end: true },
       { to: '/finance/store',         icon: Boxes,       label: 'Store & Inventory', end: true },
+    ],
+  },
+  {
+    title: 'Banking',
+    items: [
+      { to: '/finance/bank-accounts', icon: Landmark, label: 'Bank Accounts', end: true },
+      { to: '/finance/bank-reconciliation', icon: ClipboardCheck, label: 'Bank Reconciliation', end: true },
     ],
   },
   {
@@ -628,6 +643,14 @@ const managerSections: SidebarSection[] = [
       { to: '/admin/audit/finance',     icon: Shield,    label: 'Audit Log',         end: true },
       { to: '/finance/store', icon: Boxes, label: 'Store & Inventory', end: true },
       { to: '/finance/assets', icon: Landmark, label: 'Assets Ledger', end: true },
+    ],
+  },
+  {
+    title: 'School Records',
+    items: [
+      { to: '/manager/records', icon: FileArchive, label: 'E-File Archive', end: true },
+      { to: '/manager/teacher-plans', icon: BookOpen, label: 'Teacher Plans', end: true },
+      { to: '/manager/teacher-logbook', icon: FileText, label: 'Teacher Logbook', end: true },
     ],
   },
 ];

@@ -105,6 +105,11 @@ enum FinancialAuditAction {
   FINANCE_SETTINGS_UPDATED
   PAYMENT_PLAN_SAVED
   INVOICE_PLAN_APPLIED
+  BANK_POSTING_GROUP_CREATED
+  BANK_ACCOUNT_CREATED
+  BANK_JOURNAL_POSTED
+  BANK_RECONCILIATION_CREATED
+  BANK_RECONCILIATION_COMPLETED
 
   @@schema("finance")
 }
@@ -386,11 +391,13 @@ model Payment {
   ipAddress        String?
   webhookPayload   Json?
   receiptId        String?                @unique
+  bankAccountId    String?
   createdAt        DateTime               @default(now())
   updatedAt        DateTime               @updatedAt
   invoice          Invoice                @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
   receipt          Receipt?               @relation("PaymentReceipt")
   manualApproval   ManualPaymentApproval?
+  bankAccount      BankAccount?           @relation(fields: [bankAccountId], references: [id])
 
   @@index([invoiceId])
   @@index([studentId, status])
@@ -799,6 +806,176 @@ model PaymentAccount {
   updatedAt     DateTime           @updatedAt
 
   @@index([schoolId, isActive, displayOrder])
+  @@schema("finance")
+}
+
+enum BankAccountStatus {
+  ACTIVE
+  INACTIVE
+
+  @@schema("finance")
+}
+
+enum BankReconciliationStatus {
+  OPEN
+  COMPLETED
+
+  @@schema("finance")
+}
+
+enum JournalEntryStatus {
+  DRAFT
+  POSTED
+  VOID
+
+  @@schema("finance")
+}
+
+enum BankLedgerSource {
+  OPENING_BALANCE
+  GENERAL_JOURNAL
+  PAYMENT
+  ADJUSTMENT
+
+  @@schema("finance")
+}
+
+enum BankStatementLineStatus {
+  UNMATCHED
+  MATCHED
+
+  @@schema("finance")
+}
+
+model BankAccountPostingGroup {
+  id String @id @default(uuid())
+  schoolId String
+  code String
+  name String
+  cashAccountCode String
+  bankChargesAccountCode String?
+  transferAccountCode String?
+  isActive Boolean @default(true)
+  createdById String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  bankAccounts BankAccount[]
+
+  @@unique([schoolId, code])
+  @@index([schoolId, isActive])
+  @@schema("finance")
+}
+
+model BankAccount {
+  id String @id @default(uuid())
+  schoolId String
+  code String
+  name String
+  bankName String
+  accountNumber String
+  currency String @default("TZS")
+  openingBalance Decimal @default(0) @db.Decimal(18, 2)
+  postingGroupId String?
+  status BankAccountStatus @default(ACTIVE)
+  createdById String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  postingGroup BankAccountPostingGroup? @relation(fields: [postingGroupId], references: [id])
+  reconciliations BankReconciliation[]
+  journalEntries GeneralJournalEntry[]
+  ledgerEntries BankLedgerEntry[]
+  payments Payment[]
+
+  @@unique([schoolId, code])
+  @@index([schoolId, status])
+  @@schema("finance")
+}
+
+model BankReconciliation {
+  id String @id @default(uuid())
+  schoolId String
+  bankAccountId String
+  statementDate DateTime
+  statementEndingBalance Decimal @db.Decimal(18, 2)
+  bookBalance Decimal @db.Decimal(18, 2)
+  difference Decimal @db.Decimal(18, 2)
+  status BankReconciliationStatus @default(OPEN)
+  notes String?
+  createdById String
+  completedById String?
+  createdAt DateTime @default(now())
+  completedAt DateTime?
+  bankAccount BankAccount @relation(fields: [bankAccountId], references: [id])
+  statementLines BankStatementLine[]
+  ledgerEntries BankLedgerEntry[]
+
+  @@index([schoolId, bankAccountId, statementDate])
+  @@schema("finance")
+}
+
+model GeneralJournalEntry {
+  id String @id @default(uuid())
+  schoolId String
+  journalNumber String
+  entryDate DateTime
+  description String
+  debitAccountCode String
+  creditAccountCode String
+  amount Decimal @db.Decimal(18, 2)
+  bankAccountId String?
+  status JournalEntryStatus @default(DRAFT)
+  createdById String
+  postedAt DateTime?
+  postedById String?
+  createdAt DateTime @default(now())
+  bankAccount BankAccount? @relation(fields: [bankAccountId], references: [id])
+  bankLedgerEntry BankLedgerEntry?
+
+  @@index([schoolId, entryDate, status])
+  @@index([schoolId, bankAccountId])
+  @@schema("finance")
+}
+
+model BankLedgerEntry {
+  id String @id @default(uuid())
+  schoolId String
+  bankAccountId String
+  transactionDate DateTime
+  description String
+  referenceNumber String?
+  /// Signed amount: deposits are positive, withdrawals are negative.
+  amount Decimal @db.Decimal(18, 2)
+  source BankLedgerSource
+  journalEntryId String? @unique
+  paymentId String? @unique
+  reconciliationId String?
+  isReconciled Boolean @default(false)
+  createdById String
+  createdAt DateTime @default(now())
+  bankAccount BankAccount @relation(fields: [bankAccountId], references: [id])
+  journalEntry GeneralJournalEntry? @relation(fields: [journalEntryId], references: [id])
+  reconciliation BankReconciliation? @relation(fields: [reconciliationId], references: [id])
+  statementLine BankStatementLine?
+
+  @@index([schoolId, bankAccountId, transactionDate])
+  @@index([reconciliationId, isReconciled])
+  @@schema("finance")
+}
+
+model BankStatementLine {
+  id String @id @default(uuid())
+  reconciliationId String
+  transactionDate DateTime
+  description String
+  referenceNumber String?
+  amount Decimal @db.Decimal(18, 2)
+  status BankStatementLineStatus @default(UNMATCHED)
+  matchedLedgerEntryId String? @unique
+  createdAt DateTime @default(now())
+  reconciliation BankReconciliation @relation(fields: [reconciliationId], references: [id], onDelete: Cascade)
+  matchedLedgerEntry BankLedgerEntry? @relation(fields: [matchedLedgerEntryId], references: [id])
+
+  @@index([reconciliationId, status])
   @@schema("finance")
 }
 

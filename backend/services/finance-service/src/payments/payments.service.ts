@@ -63,6 +63,11 @@ export class PaymentsService {
   private async applyPaymentToInvoice(paymentId: string, actor: RequestUser) {
     const payment = await this.prisma.payment.findUnique({ where: { id: paymentId } });
     if (!payment) throw new NotFoundException('Payment not found');
+    const bankLink = await this.prisma.$queryRawUnsafe<Array<{ bankAccountId: string | null }>>(
+      'SELECT "bankAccountId" FROM finance."Payment" WHERE id=$1',
+      payment.id,
+    );
+    const bankAccountId = bankLink[0]?.bankAccountId ?? null;
 
     // Atomic increment — prevents concurrent payments from corrupting the balance
     // via a read-modify-write race. The updated invoice is re-read for status computation.
@@ -88,6 +93,22 @@ export class PaymentsService {
         data: { paidAmount, outstandingBalance: outstanding, status },
       });
     });
+
+    // A confirmed bank transfer becomes a bank-subledger movement exactly once.
+    // It stays out of the ledger while it is awaiting approval.
+    if (payment.method === PaymentMethod.BANK_TRANSFER && bankAccountId) {
+      await this.prisma.$executeRawUnsafe(
+        'INSERT INTO finance."BankLedgerEntry" (id,"schoolId","bankAccountId","transactionDate",description,"referenceNumber",amount,source,"paymentId","isReconciled","createdById","createdAt") VALUES (gen_random_uuid()::text,$1,$2,$3,$4,$5,$6,\'PAYMENT\',$7,false,$8,NOW()) ON CONFLICT ("paymentId") DO NOTHING',
+        payment.schoolId,
+        bankAccountId,
+        payment.paidAt ?? new Date(),
+        `Student payment ${payment.paymentNumber}`,
+        payment.referenceNumber ?? payment.paymentNumber,
+        payment.amount,
+        payment.id,
+        actor.id,
+      );
+    }
 
     const receipt = await this.receiptsService.issueFromPayment(payment.id, actor);
 
@@ -196,6 +217,16 @@ export class PaymentsService {
     const amount = this.decimal(dto.amount);
     if (!amount.gt(0)) throw new BadRequestException('Payment amount must be greater than zero');
 
+    if (method === PaymentMethod.BANK_TRANSFER) {
+      if (!dto.bankAccountId) throw new BadRequestException('Select the receiving bank account');
+      const bankAccounts = await this.prisma.$queryRawUnsafe<any[]>(
+        'SELECT id FROM finance."BankAccount" WHERE id=$1 AND "schoolId"=$2 AND status=\'ACTIVE\'',
+        dto.bankAccountId,
+        invoice.schoolId,
+      );
+      if (!bankAccounts.length) throw new BadRequestException('The selected bank account is not active for this school');
+    }
+
     // Payments waiting for approval already earmark part of the balance.
     const pending = await this.prisma.payment.aggregate({
       where: { invoiceId: invoice.id, status: PaymentStatus.PENDING },
@@ -239,6 +270,14 @@ export class PaymentsService {
         approvalStatus: ApprovalStatus.PENDING_APPROVAL,
       },
     });
+
+    if (method === PaymentMethod.BANK_TRANSFER && dto.bankAccountId) {
+      await this.prisma.$executeRawUnsafe(
+        'UPDATE finance."Payment" SET "bankAccountId"=$1 WHERE id=$2',
+        dto.bankAccountId,
+        payment.id,
+      );
+    }
 
     await this.prisma.manualPaymentApproval.create({
       data: {

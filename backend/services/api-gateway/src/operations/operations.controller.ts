@@ -981,6 +981,157 @@ export class OperationsController {
     return this.ui.envelope({ assessment: result });
   }
 
+  // Teacher planning and logbook records are kept in the same durable
+  // operations store as other school records. This keeps the first release
+  // additive and leaves room for a Secretary workspace later.
+  @Get('teaching-records/plans')
+  @Roles('TEACHER', 'MANAGER', 'PRINCIPAL', 'HEAD_OF_DEPARTMENT', 'SYSTEM_ADMIN')
+  teacherPlans(@CurrentUser() user: GatewayUser, @Query() query: Record<string, string>): UiEnvelope {
+    const result = this.paginatedTeachingRecords('teacher-plans', user, query, true);
+    return this.ui.envelope({ plans: result.items, pagination: result.pagination });
+  }
+
+  @Post('teaching-records/plans')
+  @Roles('TEACHER', 'SYSTEM_ADMIN')
+  createTeacherPlan(@CurrentUser() user: GatewayUser, @Body() body: Record<string, unknown>): UiEnvelope {
+    this.requireActiveSchool(user);
+    this.validateLessonPlan(body);
+    const plan = this.store.create('teacher-plans', {
+      ...this.teachingPayload(body),
+      teacherId: user.id,
+      teacherName: user.email || 'Teacher',
+      schoolId: user.activeSchoolId,
+      status: body.status || 'DRAFT',
+    }, user);
+    this.store.appendAudit({ action: 'TEACHER_PLAN_CREATED', entityType: 'TeacherPlan', entityId: plan.id, afterJson: plan }, user);
+    return this.ui.envelope({ plan });
+  }
+
+  @Patch('teaching-records/plans/:id')
+  @Roles('TEACHER', 'SYSTEM_ADMIN')
+  updateTeacherPlan(@CurrentUser() user: GatewayUser, @Param('id') id: string, @Body() body: Record<string, unknown>): UiEnvelope {
+    const current = this.assertTeachingRecord('teacher-plans', id, user);
+    if (current.teacherId !== user.id && user.role !== 'SYSTEM_ADMIN') throw new ForbiddenException('Only the plan owner may edit this plan');
+    this.validateLessonPlan(body);
+    const plan = this.store.update('teacher-plans', id, { ...this.teachingPayload(body), schoolId: current.schoolId, teacherId: current.teacherId });
+    return this.ui.envelope({ plan });
+  }
+
+  @Get('teaching-records/logbook')
+  @Roles('TEACHER', 'MANAGER', 'PRINCIPAL', 'HEAD_OF_DEPARTMENT', 'SYSTEM_ADMIN')
+  teacherLogbook(@CurrentUser() user: GatewayUser, @Query() query: Record<string, string>): UiEnvelope {
+    const result = this.paginatedTeachingRecords('teacher-logbook', user, query, true);
+    return this.ui.envelope({ entries: result.items, pagination: result.pagination });
+  }
+
+  @Post('teaching-records/logbook')
+  @Roles('TEACHER', 'SYSTEM_ADMIN')
+  createTeacherLogbook(@CurrentUser() user: GatewayUser, @Body() body: Record<string, unknown>): UiEnvelope {
+    this.requireActiveSchool(user);
+    this.validateLogbookEntry(body);
+    const entry = this.store.create('teacher-logbook', {
+      ...this.teachingPayload(body),
+      teacherId: user.id,
+      teacherName: user.email || 'Teacher',
+      schoolId: user.activeSchoolId,
+      status: body.status || 'RECORDED',
+    }, user);
+    this.store.appendAudit({ action: 'TEACHER_LOGBOOK_ENTRY_CREATED', entityType: 'TeacherLogbook', entityId: entry.id, afterJson: entry }, user);
+    return this.ui.envelope({ entry });
+  }
+
+  @Patch('teaching-records/logbook/:id')
+  @Roles('TEACHER', 'SYSTEM_ADMIN')
+  updateTeacherLogbook(@CurrentUser() user: GatewayUser, @Param('id') id: string, @Body() body: Record<string, unknown>): UiEnvelope {
+    const current = this.assertTeachingRecord('teacher-logbook', id, user);
+    if (current.teacherId !== user.id && user.role !== 'SYSTEM_ADMIN') throw new ForbiddenException('Only the logbook owner may edit this entry');
+    this.validateLogbookEntry(body);
+    return this.ui.envelope({ entry: this.store.update('teacher-logbook', id, { ...this.teachingPayload(body), schoolId: current.schoolId, teacherId: current.teacherId }) });
+  }
+
+  private paginatedTeachingRecords(collection: string, user: GatewayUser, query: Record<string, string>, ownOnly: boolean): {
+    items: OperationRecord[];
+    pagination: { page: number; limit: number; total: number; pages: number };
+  } {
+    const records = this.scopedTeachingRecords(collection, user, query, ownOnly);
+    const page = Math.max(1, Number(query.page) || 1);
+    const limit = Math.min(50, Math.max(5, Number(query.limit) || 10));
+    const total = records.length;
+    const pages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(page, pages);
+    return {
+      items: records.slice((safePage - 1) * limit, safePage * limit),
+      pagination: { page: safePage, limit, total, pages },
+    };
+  }
+
+  private scopedTeachingRecords(collection: string, user: GatewayUser, query: Record<string, string>, ownOnly: boolean): OperationRecord[] {
+    return this.store.list<OperationRecord & { schoolId?: string; teacherId?: string; date?: string; classId?: string; subjectId?: string }>(collection)
+      .filter((record) => user.scope === 'GROUP' || !record.schoolId || user.schoolIds?.includes(record.schoolId))
+      .filter((record) => !ownOnly || user.role !== 'TEACHER' || record.teacherId === user.id)
+      .filter((record) => !query.teacherId || record.teacherId === query.teacherId)
+      .filter((record) => !query.classId || record.classId === query.classId)
+      .filter((record) => !query.subjectId || record.subjectId === query.subjectId)
+      .filter((record) => !query.search || JSON.stringify(record).toLowerCase().includes(query.search.toLowerCase()))
+      .sort((left, right) => String(right.date || right.weekStart || right.createdAt).localeCompare(String(left.date || left.weekStart || left.createdAt)));
+  }
+
+  private assertTeachingRecord(collection: string, id: string, user: GatewayUser): OperationRecord & { teacherId?: string; schoolId?: string } {
+    const record = this.store.get<OperationRecord & { teacherId?: string; schoolId?: string }>(collection, id);
+    if (!record) throw new NotFoundException('Teaching record not found');
+    if (record.schoolId && user.scope !== 'GROUP' && !user.schoolIds?.includes(record.schoolId)) throw new ForbiddenException('Record belongs to another school');
+    return record;
+  }
+
+  private teachingPayload(body: Record<string, unknown>): Record<string, unknown> {
+    const allowed = [
+      'date', 'lessonDate', 'weekStart', 'weekEnd', 'academicYearId', 'termId',
+      'classId', 'className', 'stream', 'subjectId', 'subjectName', 'topic',
+      'timeFrom', 'timeTo', 'periodFrom', 'periodTo', 'mainCompetence',
+      'specificCompetence', 'mainActivity', 'specificActivities',
+      'teachingActivities', 'learningActivities', 'assessment', 'resources',
+      'references', 'remarks', 'conceptsCovered', 'teacherSignature',
+      'hodRemarks', 'schoolHeadRemarks', 'registeredBoys', 'registeredGirls',
+      'presentBoys', 'presentGirls', 'durationMinutes', 'stages', 'status',
+    ];
+    return Object.fromEntries(allowed.filter((key) => body[key] !== undefined).map((key) => [key, body[key]]));
+  }
+
+  private validateLessonPlan(body: Record<string, unknown>): void {
+    const required = ['weekStart', 'weekEnd', 'lessonDate', 'className', 'subjectName', 'mainCompetence', 'specificCompetence', 'mainActivity', 'specificActivities', 'resources', 'references'];
+    const missing = required.filter((key) => !String(body[key] ?? '').trim());
+    if (missing.length) throw new BadRequestException(`Complete the required lesson plan fields: ${missing.join(', ')}`);
+    if (String(body.weekEnd) < String(body.weekStart)) throw new BadRequestException('Week end cannot be before week start');
+    if (String(body.lessonDate) < String(body.weekStart) || String(body.lessonDate) > String(body.weekEnd)) {
+      throw new BadRequestException('Lesson date must fall within the selected teaching week');
+    }
+    if (body.timeFrom && body.timeTo && String(body.timeTo) <= String(body.timeFrom)) {
+      throw new BadRequestException('Lesson end time must be after its start time');
+    }
+    const pupilCounts = ['registeredBoys', 'registeredGirls', 'presentBoys', 'presentGirls'];
+    if (pupilCounts.some((key) => Number(body[key] ?? 0) < 0)) throw new BadRequestException('Pupil counts cannot be negative');
+    if (Number(body.presentBoys ?? 0) > Number(body.registeredBoys ?? 0) || Number(body.presentGirls ?? 0) > Number(body.registeredGirls ?? 0)) {
+      throw new BadRequestException('Present pupils cannot exceed registered pupils');
+    }
+    const stages = Array.isArray(body.stages) ? body.stages as Array<Record<string, unknown>> : [];
+    const expected = ['INTRODUCTION', 'COMPETENCE_DEVELOPMENT', 'DESIGN', 'REALISATION'];
+    if (stages.length !== expected.length || expected.some((stage) => !stages.some((row) => row.stage === stage))) {
+      throw new BadRequestException('Complete all four teaching and learning process stages');
+    }
+    if (stages.some((row) => !Number(row.durationMinutes) || !String(row.teachingActivities ?? '').trim() || !String(row.learningActivities ?? '').trim() || !String(row.assessment ?? '').trim())) {
+      throw new BadRequestException('Each process stage needs minutes, teaching activities, learning activities and assessment');
+    }
+  }
+
+  private validateLogbookEntry(body: Record<string, unknown>): void {
+    const required = ['date', 'className', 'subjectName', 'conceptsCovered'];
+    const missing = required.filter((key) => !String(body[key] ?? '').trim());
+    if (missing.length) throw new BadRequestException(`Complete the required logbook fields: ${missing.join(', ')}`);
+    if (body.periodFrom && body.periodTo && String(body.periodTo) <= String(body.periodFrom)) {
+      throw new BadRequestException('Period end must be after period start');
+    }
+  }
+
   private auditEnvelope(user: GatewayUser, query: Record<string, string>): UiEnvelope {
     let events = this.store.list('audit-events');
     if (query.action) events = events.filter((event) => event.action === query.action);

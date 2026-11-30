@@ -32,4 +32,9 @@ export class CreateManualPaymentDto {
   @IsOptional()
   @IsString()
   supportingDocumentUrl?: string;
+
+  /** Required for bank transfers so the receipt is posted to the correct bank subledger. */
+  @IsOptional()
+  @IsString()
+  bankAccountId?: string;
 }

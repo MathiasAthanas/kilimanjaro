@@ -50,6 +50,7 @@ import {
   RecordBankTransferPage,
   RecordCashPaymentPage,
 } from '../features/finance/pages/FinancePages';
+import { BankAccountsPage, BankReconciliationPage } from '../features/finance/pages/BankAccountingPages';
 import {
   BursarFundRequestsPage,
   BursarFundRequestDetailPage,
@@ -284,6 +285,7 @@ import {
   ManagerReportsPage,
   ManagerSchoolsPage,
 } from '../features/manager/pages/ManagerPages';
+import { SchoolRecordsPage } from '../features/manager/pages/SchoolRecordsPages';
 import { SchoolFormPage, SuperAdminHomePage } from '../features/superadmin/pages/SuperAdminPages';
 import { InvoiceBrandingPage, PaymentInfoPage, PaymentPlansPage } from '../features/finance/pages/FinanceConfigPages';
 import { ResidencePage } from '../features/residence/pages/ResidencePage';
@@ -467,6 +469,8 @@ export const router = createBrowserRouter([
       { path: '/finance/payment-info', element: <PaymentInfoPage /> },
       { path: '/finance/invoice-branding', element: <InvoiceBrandingPage /> },
       { path: '/finance/payment-plans', element: <PaymentPlansPage /> },
+      { path: '/finance/bank-accounts', element: <BankAccountsPage /> },
+      { path: '/finance/bank-reconciliation', element: <BankReconciliationPage /> },
       { path: '/residence', element: <ResidencePage /> },
       { path: '/finance/assets', element: <AssetsListPage /> },
       { path: '/finance/assets/create', element: <CreateAssetPage /> },
@@ -509,6 +513,11 @@ export const router = createBrowserRouter([
       { path: '/manager/reports', element: <ManagerReportsPage /> },
       { path: '/manager/fund-approvals', element: <ManagerFundApprovalsPage /> },
       { path: '/manager/fund-approvals/:id', element: <ManagerFundApprovalDetailPage /> },
+      { path: '/manager/records', element: <SchoolRecordsPage /> },
+      { path: '/manager/teacher-plans', element: <SchoolRecordsPage mode="plans" /> },
+      { path: '/manager/teacher-logbook', element: <SchoolRecordsPage mode="logbook" /> },
+      { path: '/teacher/plans', element: <SchoolRecordsPage mode="plans" /> },
+      { path: '/teacher/logbook', element: <SchoolRecordsPage mode="logbook" /> },
       { path: '/manager/finance', element: <GroupFinancePage /> },
       { path: '/finance-group', element: <GroupFinancePage /> },
       { path: '/superadmin', element: <SuperAdminHomePage /> },

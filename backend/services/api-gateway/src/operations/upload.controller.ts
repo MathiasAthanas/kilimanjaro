@@ -1,5 +1,6 @@
 import {
   Controller,
+  Body,
   Delete,
   ForbiddenException,
   Get,
@@ -8,6 +9,7 @@ import {
   OnModuleInit,
   Param,
   Post,
+  Query,
   Res,
   UploadedFile,
   UseInterceptors,
@@ -82,9 +84,58 @@ export class UploadController implements OnModuleInit {
       uploadedByRole: user.role,
       visibility: 'PRIVATE',
       entityType: 'upload',
+      folder: 'general',
     }, user) as OperationRecord;
     this.store.appendAudit({ action: 'FILE_UPLOADED', entityType: 'FileObject', entityId: record.id, afterJson: { name: file.originalname, size: file.size, mime: file.mimetype } }, user);
     return this.ui.envelope({ file: { ...record, url: `/api/v1/files/${record.id}/serve` } });
+  }
+
+  /** Manager/administration archive upload. The metadata is persisted with the
+   * path so a future Secretary workspace can use the same secure records. */
+  @Post('archive/upload')
+  @ApiOperation({ summary: 'Upload a school e-file into the private archive' })
+  @ApiConsumes('multipart/form-data')
+  @Roles('SYSTEM_ADMIN', 'MANAGER')
+  @UseInterceptors(FileInterceptor('file', { storage: storageOptions, limits: { fileSize: MAX_FILE_SIZE_BYTES }, fileFilter }))
+  uploadEFile(
+    @UploadedFile() file: Express.Multer.File,
+    @Body() body: Record<string, string>,
+    @CurrentUser() user: GatewayUser,
+  ) {
+    if (!file) throw new NotFoundException('No file received — use field name "file"');
+    const record = this.store.create('files', {
+      schoolId: user.activeSchoolId,
+      originalName: file.originalname,
+      title: body.title?.trim() || file.originalname,
+      description: body.description?.trim() || '',
+      category: body.category?.trim() || 'GENERAL',
+      folder: body.folder?.trim() || 'school-records',
+      mimeType: file.mimetype,
+      sizeBytes: file.size,
+      storageKey: `disk://${file.filename}`,
+      uploadedById: user.id,
+      uploadedByRole: user.role,
+      visibility: 'PRIVATE',
+      entityType: 'efile',
+    }, user) as OperationRecord;
+    this.store.appendAudit({ action: 'EFILE_UPLOADED', entityType: 'EFile', entityId: record.id, afterJson: { name: file.originalname, category: record.category, folder: record.folder } }, user);
+    return this.ui.envelope({ file: { ...record, url: `/api/v1/files/${record.id}/serve` } });
+  }
+
+  @Get('archive/list')
+  @Roles('SYSTEM_ADMIN', 'MANAGER')
+  listEFiles(@CurrentUser() user: GatewayUser, @Query('category') category?: string) {
+    const files = this.store.list<OperationRecord & { entityType?: string; schoolId?: string; category?: string; uploadedByRole?: string; folder?: string }>('files')
+      .filter((file) => this.isEFileRecord(file))
+      .filter((file) => !category || file.category === category)
+      .filter((file) => user.scope === 'GROUP' || !file.schoolId || user.schoolIds?.includes(file.schoolId));
+    return this.ui.envelope({ files: files.map((file) => ({
+      ...file,
+      title: file.title || file.originalName || 'Archived file',
+      category: file.category || 'SCHOOL_RECORD',
+      folder: file.folder === 'general' ? 'school-records' : (file.folder || 'school-records'),
+      url: `/api/v1/files/${file.id}/serve`,
+    })) });
   }
 
   /** Serve a stored file — streams the actual bytes */
@@ -93,6 +144,9 @@ export class UploadController implements OnModuleInit {
   async serveFile(@Param('id') id: string, @Res() res: Response, @CurrentUser() user: GatewayUser) {
     const record = this.store.get<OperationRecord>('files', id);
     if (!record) throw new NotFoundException('File not found');
+    if (this.isEFileRecord(record) && !['SYSTEM_ADMIN', 'MANAGER'].includes(user.role)) {
+      throw new ForbiddenException('The E-File Archive is restricted to managers');
+    }
     this.assertSchoolAccess(record, user);
     const storageKey = String(record.storageKey ?? '');
     if (!storageKey.startsWith('disk://')) return res.status(404).json({ success: false, message: 'File not available for streaming' });
@@ -127,5 +181,13 @@ export class UploadController implements OnModuleInit {
     if (schoolId && user.scope !== 'GROUP' && !user.schoolIds?.includes(schoolId)) {
       throw new ForbiddenException('File belongs to another school');
     }
+  }
+
+  private isEFileRecord(record: OperationRecord): boolean {
+    return record.entityType === 'efile' || (
+      record.entityType === 'upload' &&
+      record.uploadedByRole === 'MANAGER' &&
+      record.folder === 'general'
+    );
   }
 }

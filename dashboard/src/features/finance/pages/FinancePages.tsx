@@ -123,6 +123,7 @@ import {
   useFeeRecalculationPreview,
   useApplyFeeRecalculationMutation,
 } from '../api/finance.hooks';
+import { useBankAccounts } from '../api/bankAccounting.hooks';
 import {
   ActionPanel,
   AmountDisplay,
@@ -1522,7 +1523,9 @@ function SmartPaymentForm({ method }: { method: 'cash' | 'bank' }) {
   const [paymentDate, setPaymentDate]       = useState(() => new Date().toISOString().slice(0, 10));
   const [notes, setNotes]                   = useState('');
   const [reference, setReference]           = useState('');
-  const [bankName, setBankName]             = useState('');
+  const [bankAccountId, setBankAccountId]   = useState('');
+  const { data: bankAccounts = [] } = useBankAccounts();
+  const selectedBankAccount = (bankAccounts as Array<Record<string, unknown>>).find((row) => row.id === bankAccountId);
   const [evidenceFile, setEvidenceFile]     = useState<UploadedFile | null>(null);
   const [uploadError, setUploadError]       = useState('');
   const [overpayConfirmed, setOverpayConfirmed] = useState(false);
@@ -1562,7 +1565,7 @@ function SmartPaymentForm({ method }: { method: 'cash' | 'bank' }) {
   const overpay            = isOverpayment(amount, outstanding);
   const missingReference   = method === 'bank' && !reference.trim();
   const duplicateRef       = method === 'bank' && debouncedReference.length >= 4 && (referenceMatches?.items ?? []).some((p) => String(p.reference ?? '').toLowerCase() === debouncedReference.toLowerCase());
-  const canSubmit          = !!selectedInvoice && amount > 0 && !missingReference && (!overpay || overpayConfirmed);
+  const canSubmit          = !!selectedInvoice && amount > 0 && !missingReference && (method === 'cash' || Boolean(bankAccountId)) && (!overpay || overpayConfirmed);
   const isPending          = cashMutation.isPending || bankMutation.isPending;
 
   const searchResults = (search.trim().length >= 2 && search.trim() === debouncedSearch ? searchLedger?.items ?? [] : []) as unknown as typeof invoices;
@@ -1590,8 +1593,7 @@ function SmartPaymentForm({ method }: { method: 'cash' | 'bank' }) {
     };
     if (method === 'bank') {
       body.referenceNumber = reference.trim();
-      const bankNote = bankName.trim() ? `Bank: ${bankName.trim()}` : '';
-      body.notes = [body.notes, bankNote].filter(Boolean).join('\n') || undefined;
+      body.bankAccountId = bankAccountId;
       if (evidenceFile) body.supportingDocumentUrl = evidenceFile.url;
     }
     const mutate = method === 'cash' ? cashMutation : bankMutation;
@@ -1738,6 +1740,19 @@ function SmartPaymentForm({ method }: { method: 'cash' | 'bank' }) {
                   </label>
                 ) : (
                   <>
+                    <label className="block md:col-span-2">
+                      <span className="text-[11px] font-black uppercase tracking-widest text-[#64748b]">Receiving Bank Account *</span>
+                      <select
+                        value={bankAccountId}
+                        onChange={(e) => setBankAccountId(e.target.value)}
+                        className="mt-2 h-11 w-full rounded-lg border border-[#d5dde6] bg-[#f7f9fb] px-3 font-semibold outline-none focus:border-[#00334f] focus:bg-white focus:ring-2 focus:ring-[#00334f]/10"
+                      >
+                        <option value="">Select the bank subledger receiving this transfer</option>
+                        {(bankAccounts as Array<Record<string, unknown>>).map((row) => (
+                          <option key={String(row.id)} value={String(row.id)}>{String(row.code)} · {String(row.name)} · {String(row.accountNumber)}</option>
+                        ))}
+                      </select>
+                    </label>
                     <label className="block">
                       <span className="text-[11px] font-black uppercase tracking-widest text-[#64748b]">Bank Reference # *</span>
                       <input
@@ -1747,15 +1762,11 @@ function SmartPaymentForm({ method }: { method: 'cash' | 'bank' }) {
                         placeholder="e.g. CRDB-20260601-XXXXX"
                       />
                     </label>
-                    <label className="block">
-                      <span className="text-[11px] font-black uppercase tracking-widest text-[#64748b]">Bank Name</span>
-                      <input
-                        value={bankName}
-                        onChange={(e) => setBankName(e.target.value)}
-                        className="mt-2 h-11 w-full rounded-lg border border-[#d5dde6] bg-[#f7f9fb] px-3 font-semibold outline-none focus:border-[#00334f] focus:bg-white focus:ring-2 focus:ring-[#00334f]/10"
-                        placeholder="e.g. CRDB Bank, NMB, Stanbic"
-                      />
-                    </label>
+                    <div className="rounded-lg border border-[#10b981]/30 bg-[#10b981]/5 px-3 py-2.5">
+                      <p className="text-[10px] font-black uppercase tracking-widest text-[#047857]">Bank ledger posting</p>
+                      <p className="mt-1 text-xs font-bold text-[#334155]">{selectedBankAccount ? `${String(selectedBankAccount.bankName)} · ${String(selectedBankAccount.accountNumber)}` : 'Select the receiving bank account above.'}</p>
+                      <p className="mt-1 text-[11px] font-semibold text-[#64748b]">After approval, this payment is posted once to the selected bank ledger and becomes available for reconciliation.</p>
+                    </div>
                     {/* Bank slip upload */}
                     <div className="md:col-span-2">
                       <span className="text-[11px] font-black uppercase tracking-widest text-[#64748b]">Bank Slip / Evidence</span>
