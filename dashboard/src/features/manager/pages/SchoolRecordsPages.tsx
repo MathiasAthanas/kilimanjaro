@@ -93,7 +93,14 @@ function LogForm({ form, setForm, busy, editing, save }: FormProps) { return <di
 function Archive({ rows, busy, upload }: { rows: Row[]; busy: boolean; upload: (file: File) => Promise<void> }) {
   const openFile = async (row: Row) => {
     try {
-      const response = await api.get(row.url, { responseType: 'blob' });
+      // The API client already prefixes requests with `/api/v1`. Archive
+      // records keep a public API path for non-dashboard consumers, so using
+      // that value directly would produce `/api/v1/api/v1/...` here.
+      const filePath = row.id
+        ? `/files/${encodeURIComponent(String(row.id))}/serve`
+        : String(row.url || '').replace(/^\/api\/v1(?=\/)/, '');
+      if (!filePath) throw new Error('This archived file has no storage reference.');
+      const response = await api.get(filePath, { responseType: 'blob' });
       const url = URL.createObjectURL(response.data);
       window.open(url, '_blank', 'noopener,noreferrer');
       window.setTimeout(() => URL.revokeObjectURL(url), 60_000);

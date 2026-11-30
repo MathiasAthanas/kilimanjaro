@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Controller,
   Body,
   Delete,
@@ -34,6 +35,9 @@ const ALLOWED_MIME = new Set([
   'application/pdf', 'text/csv',
   'application/vnd.ms-excel',
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  // WPS Office uses vendor MIME values for otherwise standard Excel files.
+  'application/wps-office.xls',
+  'application/wps-office.xlsx',
 ]);
 
 const storageOptions = diskStorage({
@@ -47,7 +51,7 @@ const storageOptions = diskStorage({
 const fileFilter = (_req: unknown, file: Express.Multer.File, cb: (e: Error | null, ok: boolean) => void) => {
   ALLOWED_MIME.has(file.mimetype)
     ? cb(null, true)
-    : cb(new Error(`File type not allowed: ${file.mimetype}`), false);
+    : cb(new BadRequestException(`File type not allowed: ${file.mimetype}. Upload a PDF, spreadsheet, CSV, or image.`), false);
 };
 
 @ApiTags('Files')
