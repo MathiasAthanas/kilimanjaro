@@ -218,8 +218,56 @@ export class FeeStructuresService {
       previousValue: existing,
       newValue: updated,
     });
+    await this.redis.delByPattern('fee-structures:*');
+    await this.redis.delByPattern('fee-matrix:*');
 
     return updated;
+  }
+
+  /**
+   * Turn a deactivated price back on. If another active price already covers the same fee, class or level,
+   * residence and term, that one is switched off so the two never both apply.
+   */
+  async activate(id: string, user: RequestUser) {
+    const existing = await this.prisma.feeStructure.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('Fee structure not found');
+    assertSchoolInScope(user, existing.schoolId ?? null);
+    if (existing.isActive) return { ...existing, replaced: 0 };
+
+    const { updated, replaced } = await this.prisma.$transaction(async (tx) => {
+      const clash = await tx.feeStructure.updateMany({
+        where: {
+          id: { not: id },
+          isActive: true,
+          schoolId: existing.schoolId,
+          feeCategoryId: existing.feeCategoryId,
+          academicYearId: existing.academicYearId,
+          termId: existing.termId,
+          classId: existing.classId,
+          educationStage: existing.educationStage,
+          classLevel: existing.classLevel,
+          studentGroup: existing.studentGroup,
+          residenceType: existing.residenceType,
+        },
+        data: { isActive: false, updatedById: user.id },
+      });
+      const row = await tx.feeStructure.update({ where: { id }, data: { isActive: true, updatedById: user.id } });
+      return { updated: row, replaced: clash.count };
+    });
+
+    await this.audit.log({
+      entityType: 'FeeStructure',
+      entityId: id,
+      action: FinancialAuditAction.FEE_STRUCTURE_ACTIVATED,
+      performedById: user.id,
+      performedByRole: user.role,
+      previousValue: existing,
+      newValue: updated,
+      metadata: { schoolId: existing.schoolId, replacedActivePrices: replaced },
+    });
+    await this.redis.delByPattern('fee-structures:*');
+    await this.redis.delByPattern('fee-matrix:*');
+    return { ...updated, replaced };
   }
 
   async createStudentGroup(dto: CreateStudentGroupDto, user: RequestUser) {

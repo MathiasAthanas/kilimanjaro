@@ -8,7 +8,7 @@ const lines = [
 ];
 
 describe('payment plan schedule', () => {
-  it('splits tuition by percentage and puts the other fees in one row due at issue', () => {
+  it('splits every fee on the invoice by percentage, with no separate other-items row', () => {
     const rows = buildSchedule(
       {
         coveredCategoryIds: ['tuition'],
@@ -23,11 +23,11 @@ describe('payment plan schedule', () => {
       lines,
       issued,
     );
-    expect(rows.map((r) => r.amount)).toEqual([1185000, 474000, 711000, 1659000, 711000, 800000]);
+    expect(rows.map((r) => r.amount)).toEqual([1385000, 554000, 831000, 1939000, 831000]);
     expect(rows.reduce((s, r) => s + r.amount, 0)).toBe(5540000);
-    expect(rows[5].label).toBe('Other items');
-    expect(rows[5].description).toContain('Admission form (200,000)');
-    expect(rows[5].dueDate.toISOString().slice(0, 10)).toBe('2026-10-26');
+    expect(rows).toHaveLength(5);
+    expect(rows.some((r) => r.label === 'Other items')).toBe(false);
+    expect(rows[0].description).toBe('Tuition Fee, Admission form, Text book');
   });
 
   it('lets one instalment take whatever is left', () => {

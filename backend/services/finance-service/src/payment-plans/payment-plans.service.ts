@@ -1,3 +1,4 @@
+import { lineNetCents } from '../invoices/invoice-lines';
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { FinancialAuditAction, InvoiceStatus, Prisma } from '../../generated/prisma';
 import { AuditService } from '../audit/audit.service';
@@ -135,13 +136,9 @@ export class PaymentPlansService {
   /** Show what a plan would produce, before saving it. */
   preview(dto: PreviewPlanDto) {
     const errors = validatePlanDefinition(dto.installments.map(toDef));
-    const lines: ScheduleLine[] = [{ feeCategoryId: 'covered', name: 'Covered fees', amount: dto.amountToSplit }];
-    if (dto.otherAmount && dto.otherAmount > 0) lines.push({ feeCategoryId: 'other', name: 'Other items', amount: dto.otherAmount });
-    const rows = buildSchedule(
-      { coveredCategoryIds: dto.otherAmount && dto.otherAmount > 0 ? ['covered'] : [], otherItemsLabel: dto.otherItemsLabel, otherItemsDueDays: dto.otherItemsDueDays ?? 0, installments: dto.installments.map(toDef) },
-      lines,
-      new Date(),
-    );
+    const amount = Number(dto.amountToSplit || 0) + Number(dto.otherAmount || 0);
+    const lines: ScheduleLine[] = [{ feeCategoryId: 'all', name: 'All fees', amount }];
+    const rows = buildSchedule({ coveredCategoryIds: [], installments: dto.installments.map(toDef) }, lines, new Date());
     return { errors, rows };
   }
 
@@ -174,7 +171,7 @@ export class PaymentPlansService {
       : await this.pickTemplate({ schoolId: invoice.schoolId, residenceType: invoice.residenceType, educationStage: invoice.educationStage, classLevel: invoice.classLevel, academicYearId: invoice.academicYearId, termId: invoice.termId });
     if (!template) return 0;
     if (template.schoolId !== invoice.schoolId) throw new BadRequestException('That payment plan belongs to another school');
-    const lines: ScheduleLine[] = invoice.lineItems.map((l) => ({ feeCategoryId: l.feeCategoryId, name: l.feeCategoryName, amount: Number(l.amount) }));
+    const lines: ScheduleLine[] = invoice.lineItems.map((l) => ({ feeCategoryId: l.feeCategoryId, name: l.feeCategoryName, amount: lineNetCents(l) / 100 }));
     // A discount lowers the fees being split, so it is taken off the covered amount before splitting.
     const rows = buildSchedule(templateDef(template), lines, invoice.issuedAt ?? invoice.createdAt);
     if (!rows.length) return 0;

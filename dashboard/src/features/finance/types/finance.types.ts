@@ -34,7 +34,7 @@ export type Invoice = {
   status: Extract<FinanceStatus, 'PAID' | 'PARTIAL' | 'PARTIALLY_PAID' | 'ISSUED' | 'DRAFT' | 'WAIVED' | 'OVERDUE' | 'VOID' | 'CANCELLED'>;
   dueDate: string;
   lastPayment: string;
-  lineItems: Array<{ category: string; amount: number; mandatory: boolean }>;
+  lineItems: Array<{ id?: string; category: string; amount: number; mandatory: boolean; discountAmount?: number; discountReason?: string; waivedAmount?: number; waiverReason?: string }>;
 };
 
 export type Payment = {

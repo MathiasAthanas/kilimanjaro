@@ -136,6 +136,10 @@ function normaliseInvoice(raw: unknown) {
       category: strOf(item.category, item.feeCategoryName, item.name, item.description, item.feeCategoryId) || 'Fee item',
       mandatory: item.mandatory === undefined ? true : Boolean(item.mandatory),
       amount: decimalToNumber(item.amount ?? item.totalAmount ?? item.value),
+      discountAmount: decimalToNumber(item.discountAmount),
+      discountReason: strOf(item.discountReason),
+      waivedAmount: decimalToNumber(item.waivedAmount),
+      waiverReason: strOf(item.waiverReason),
     };
   });
   const invoicePayments = arrayFromApi(inv, ['payments']).map((rawPayment) => {
@@ -1087,7 +1091,62 @@ export function useDeactivateFeeStructureMutation() {
   return useMutation({
     mutationFn: (id: string) =>
       api.patch(`/finance/fee-structures/${id}/deactivate`, {}).then((r) => r.data?.data ?? r.data),
-    onSuccess: () => qc.invalidateQueries({ queryKey: financeKeys.feeStructures() }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: financeKeys.feeStructures() });
+      qc.invalidateQueries({ queryKey: financeKeys.feeMatrix() });
+    },
+  });
+}
+
+/** Turn a deactivated price back on (another active price for the same target is switched off). */
+export function useActivateFeeStructureMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      api.patch(`/finance/fee-structures/${id}/activate`, {}).then((r) => (r.data?.data ?? r.data) as { replaced?: number }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: financeKeys.feeStructures() });
+      qc.invalidateQueries({ queryKey: financeKeys.feeMatrix() });
+    },
+  });
+}
+
+export type DeleteInvoicesBody = {
+  scope: 'SELECTED' | 'STUDENT' | 'CLASS' | 'ALL';
+  invoiceIds?: string[];
+  studentId?: string;
+  classId?: string;
+  termId?: string;
+  academicYearId?: string;
+};
+
+/** Delete invoices for good, with their payments and receipts. */
+export function useDeleteInvoicesMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: DeleteInvoicesBody) =>
+      api.post('/finance/invoices/delete', body).then((r) => (r.data?.data ?? r.data) as { deleted: number; payments: number; receipts: number }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: financeKeys.all }),
+  });
+}
+
+/** Discount one fee on an invoice (0 removes the discount). */
+export function useLineDiscountMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ invoiceId, lineId, discountAmount, discountReason }: { invoiceId: string; lineId: string; discountAmount: string; discountReason: string }) =>
+      api.patch(`/finance/invoices/${invoiceId}/lines/${lineId}/discount`, { discountAmount, discountReason }).then((r) => r.data?.data ?? r.data),
+    onSuccess: () => qc.invalidateQueries({ queryKey: financeKeys.all }),
+  });
+}
+
+/** Waive what is left of one fee on an invoice, or bring it back with restore. */
+export function useLineWaiveMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ invoiceId, lineId, waiverReason, restore }: { invoiceId: string; lineId: string; waiverReason?: string; restore?: boolean }) =>
+      api.patch(`/finance/invoices/${invoiceId}/lines/${lineId}/waive`, { waiverReason, restore }).then((r) => r.data?.data ?? r.data),
+    onSuccess: () => qc.invalidateQueries({ queryKey: financeKeys.all }),
   });
 }
 

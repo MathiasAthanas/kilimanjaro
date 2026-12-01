@@ -1,6 +1,6 @@
 /**
  * Pure instalment maths for payment plans. Money is handled in whole cents so splits never drift by a fraction.
- * A plan splits the "covered" fees of an invoice (usually tuition); every other fee goes into one "other items" row.
+ * A plan splits every fee on an invoice into its instalments, so the instalments always add up to the whole invoice.
  */
 
 export type PlanInstallmentDef = {
@@ -35,7 +35,6 @@ export type ScheduleRow = {
 const cents = (value: number) => Math.round((Number(value) || 0) * 100);
 const fromCents = (value: number) => Math.round(value) / 100;
 const addDays = (date: Date, days: number) => new Date(date.getTime() + days * 24 * 60 * 60 * 1000);
-const money = (value: number) => value.toLocaleString('en-US', { maximumFractionDigits: 2 });
 
 /** Problems that make a plan definition unusable; an empty list means it is fine to save. */
 export function validatePlanDefinition(installments: PlanInstallmentDef[]): string[] {
@@ -71,11 +70,9 @@ export function validatePlanDefinition(installments: PlanInstallmentDef[]): stri
 }
 
 export function buildSchedule(plan: PlanDef, lines: ScheduleLine[], issuedAt: Date): ScheduleRow[] {
-  const coveredIds = plan.coveredCategoryIds ?? [];
-  const covered = coveredIds.length ? lines.filter((l) => coveredIds.includes(l.feeCategoryId)) : lines;
-  const other = coveredIds.length ? lines.filter((l) => !coveredIds.includes(l.feeCategoryId)) : [];
+  // Every fee is split; there is no separate "other items" row any more (older plans may still carry covered ids).
+  const covered = lines;
   const coveredCents = covered.reduce((sum, l) => sum + cents(l.amount), 0);
-  const otherCents = other.reduce((sum, l) => sum + cents(l.amount), 0);
 
   const ordered = [...plan.installments].sort((a, b) => a.sequence - b.sequence);
   const amounts = ordered.map((i) => (i.percent != null ? Math.round((coveredCents * i.percent) / 100) : i.fixedAmount != null ? cents(i.fixedAmount) : 0));
@@ -86,8 +83,8 @@ export function buildSchedule(plan: PlanDef, lines: ScheduleLine[], issuedAt: Da
     if (restIndex >= 0) {
       amounts[restIndex] = Math.max(0, coveredCents - withoutRest);
     }
-    // Whatever rounding or changed fees leave over goes to the last instalment, so the plan always adds up to the fees it covers.
-    let diff = coveredCents - amounts.reduce((sum, a) => sum + a, 0);
+    // Whatever rounding or changed fees leave over goes to the last instalment, so the plan always adds up to the invoice.
+    const diff = coveredCents - amounts.reduce((sum, a) => sum + a, 0);
     if (diff !== 0) {
       const last = amounts.length - 1;
       if (amounts[last] + diff >= 0) {
@@ -99,7 +96,6 @@ export function buildSchedule(plan: PlanDef, lines: ScheduleLine[], issuedAt: Da
           amounts[idx] = idx === last ? coveredCents - used : Math.round((a * coveredCents) / total);
           used += idx === last ? 0 : amounts[idx];
         });
-        diff = 0;
       }
     }
   }
@@ -111,16 +107,6 @@ export function buildSchedule(plan: PlanDef, lines: ScheduleLine[], issuedAt: Da
     ordered.forEach((item, idx) => {
       const due = item.dueDate ? new Date(item.dueDate) : addDays(issuedAt, item.dueDaysAfterIssue ?? 0);
       rows.push({ sequence: rows.length + 1, groupLabel: item.groupLabel ?? null, label: item.label, description: coveredText, amount: fromCents(amounts[idx]), dueDate: due });
-    });
-  }
-  if (otherCents > 0) {
-    rows.push({
-      sequence: rows.length + 1,
-      groupLabel: null,
-      label: plan.otherItemsLabel?.trim() || 'Other items',
-      description: other.map((l) => `${l.name} (${money(l.amount)})`).join(', '),
-      amount: fromCents(otherCents),
-      dueDate: addDays(issuedAt, plan.otherItemsDueDays ?? 0),
     });
   }
   return rows;

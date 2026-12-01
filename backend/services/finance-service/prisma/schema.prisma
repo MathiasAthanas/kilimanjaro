@@ -65,6 +65,7 @@ enum FinancialAuditAction {
   FEE_STRUCTURE_CREATED
   FEE_STRUCTURE_UPDATED
   FEE_STRUCTURE_DEACTIVATED
+  FEE_STRUCTURE_ACTIVATED
   INVOICE_GENERATED
   INVOICE_ISSUED
   INVOICE_CANCELLED
@@ -72,6 +73,9 @@ enum FinancialAuditAction {
   INVOICE_DISCOUNT_APPLIED
   INVOICE_FEE_REVIEW_MARKED
   INVOICE_FEE_RECALCULATED
+  INVOICE_LINE_DISCOUNTED
+  INVOICE_LINE_WAIVED
+  INVOICE_DELETED
   STUDENT_FEE_ASSIGNED
   STUDENT_FEE_REMOVED
   PAYMENT_RECORDED
@@ -350,6 +354,14 @@ model InvoiceLineItem {
   feeCategoryId   String
   feeCategoryName String
   amount          Decimal      @db.Decimal(12, 2)
+  /// Taken off this one fee only. What the family owes for the line is amount - discountAmount - waivedAmount.
+  discountAmount  Decimal      @default(0) @db.Decimal(12, 2)
+  discountReason  String?
+  /// The part of this fee that was written off.
+  waivedAmount    Decimal      @default(0) @db.Decimal(12, 2)
+  waiverReason    String?
+  waivedAt        DateTime?
+  waivedById      String?
   currency        String       @default("TZS")
   isPaid          Boolean      @default(false)
   createdAt       DateTime     @default(now())

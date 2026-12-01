@@ -10,7 +10,6 @@ import { useAuthStore } from '../../../lib/auth/authStore';
 import { useSchoolStore } from '../../../lib/school/schoolStore';
 import { toast } from '../../../lib/toast';
 import { FinanceBreadcrumb, FinanceWorkspaceShell } from '../components/FinanceWorkspaceShell';
-import { useFeeCategories } from '../api/finance.hooks';
 import { useFinanceAcademicYears, useFinanceTerms } from '../api/financeOps.hooks';
 import {
   openSampleInvoice,
@@ -363,7 +362,6 @@ const describePlan = (p: PaymentPlan) =>
 
 export function PaymentPlansPage() {
   const { data: plans = [], isLoading, isError, refetch } = usePaymentPlans(true);
-  const { data: categories = [] } = useFeeCategories() as unknown as { data: Array<{ id: string; name: string }> };
   const { data: years = [] } = useFinanceAcademicYears();
   const { data: terms = [] } = useFinanceTerms();
   const create = useCreatePaymentPlan();
@@ -372,20 +370,20 @@ export function PaymentPlansPage() {
   const applyToTerm = useApplyPlansToTerm();
   const preview = usePreviewPlan();
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [sample, setSample] = useState({ split: '4740000', other: '1600000' });
+  const [sample, setSample] = useState({ split: '6340000' });
   const [applyTerm, setApplyTerm] = useState('');
   const [previewData, setPreviewData] = useState<{ errors: string[]; rows: Array<{ label: string; groupLabel: string | null; description: string | null; amount: number; dueDate: string }> } | null>(null);
 
   const termYear = (termId: string) => (terms as Array<{ id: string; academicYearId: string }>).find((t) => t.id === termId)?.academicYearId ?? '';
 
   // Keep the preview in step with the draft.
-  const draftKey = useMemo(() => JSON.stringify({ r: draft?.rows, s: sample, c: draft?.coveredCategoryIds.length, o: draft?.otherItemsLabel, d: draft?.otherItemsDueDays }), [draft, sample]);
+  const draftKey = useMemo(() => JSON.stringify({ r: draft?.rows, s: sample }), [draft, sample]);
   useEffect(() => {
     if (!draft) { setPreviewData(null); return; }
     const timer = setTimeout(() => {
       const installments = toInstallments(draft.rows);
       preview.mutate(
-        { installments, amountToSplit: Number(sample.split) || 0, otherAmount: draft.coveredCategoryIds.length ? Number(sample.other) || 0 : 0, otherItemsLabel: draft.otherItemsLabel || undefined, otherItemsDueDays: Number(draft.otherItemsDueDays) || 0 },
+        { installments, amountToSplit: Number(sample.split) || 0 },
         { onSuccess: setPreviewData, onError: () => setPreviewData(null) },
       );
     }, 350);
@@ -405,9 +403,7 @@ export function PaymentPlansPage() {
       classLevel: draft.classLevel ? Number(draft.classLevel) : null,
       academicYearId: draft.academicYearId || null,
       termId: draft.termId || null,
-      coveredCategoryIds: draft.coveredCategoryIds,
-      otherItemsLabel: draft.otherItemsLabel.trim() || undefined,
-      otherItemsDueDays: Number(draft.otherItemsDueDays) || 0,
+      coveredCategoryIds: [],
       installments: toInstallments(draft.rows),
     };
     const done = { onSuccess: () => { toast('Payment plan saved', 'success'); setDraft(null); }, onError: (e: unknown) => toast(errorMessage(e, 'Could not save the plan'), 'error') };
@@ -430,7 +426,7 @@ export function PaymentPlansPage() {
           <div className="space-y-gutter">
             <section className="rounded-lg border border-[#d5dde6] bg-white p-5">
               <h2 className="font-display text-xl font-black text-[#00334f]">How parents can pay</h2>
-              <p className="text-sm font-semibold text-[#64748b]">A plan splits a fee, usually tuition, into instalments with due dates. Each new invoice gets the best matching plan and shows it to the parent. The invoice total never changes.</p>
+              <p className="text-sm font-semibold text-[#64748b]">A plan splits the whole invoice into instalments with due dates. Each new invoice gets the best matching plan and shows it to the parent. The invoice total never changes.</p>
               {isLoading ? <div className="mt-4"><SkeletonTable cols={3} /></div> : isError ? <DataError message="Could not load payment plans." onRetry={refetch} /> : plans.length === 0 ? (
                 <div className="mt-4"><EmptyState title="No payment plans yet" description="Create one, for example 50% by the first deadline and 50% by the second. Without a plan, invoices are paid in one amount." /></div>
               ) : (
@@ -497,23 +493,6 @@ export function PaymentPlansPage() {
               </div>
 
               <div className="mt-6">
-                <p className={cap}>Which fees are split into instalments</p>
-                <p className="text-xs font-semibold text-[#64748b]">Pick the fees to split, usually tuition. Nothing ticked splits every fee. Fees not ticked are collected together as one &quot;other items&quot; payment.</p>
-                <div className="mt-2 flex flex-wrap gap-2">
-                  {categories.map((c) => {
-                    const on = draft.coveredCategoryIds.includes(c.id);
-                    return <button key={c.id} type="button" aria-pressed={on} onClick={() => setDraft({ ...draft, coveredCategoryIds: on ? draft.coveredCategoryIds.filter((x) => x !== c.id) : [...draft.coveredCategoryIds, c.id] })} className={`rounded-full border px-3 py-1 text-xs font-black ${on ? 'border-[#00334f] bg-[#00334f] text-white' : 'border-[#d5dde6] text-[#475569] hover:border-[#00334f]/50'}`}>{c.name}</button>;
-                  })}
-                </div>
-                {draft.coveredCategoryIds.length > 0 && (
-                  <div className="mt-3 grid gap-3 md:grid-cols-2">
-                    <label><span className="text-[10px] font-black uppercase text-slate-400">Name of the other-items payment</span><input value={draft.otherItemsLabel} onChange={(e) => setDraft({ ...draft, otherItemsLabel: e.target.value })} className={input} /></label>
-                    <label><span className="text-[10px] font-black uppercase text-slate-400">Due (days after the invoice)</span><input type="number" min={0} value={draft.otherItemsDueDays} onChange={(e) => setDraft({ ...draft, otherItemsDueDays: e.target.value })} className={input} /></label>
-                  </div>
-                )}
-              </div>
-
-              <div className="mt-6">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className={cap}>Instalments</p>
                   <div className="flex flex-wrap gap-1.5">
@@ -559,8 +538,7 @@ export function PaymentPlansPage() {
                 <h3 className="font-display text-base font-black text-[#00334f]">What a parent would see</h3>
                 <p className="text-xs font-semibold text-[#64748b]">Try an example invoice.</p>
                 <div className="mt-3 grid gap-3">
-                  <label><span className="text-[10px] font-black uppercase text-slate-400">Fees split by the plan (TZS)</span><input type="number" value={sample.split} onChange={(e) => setSample({ ...sample, split: e.target.value })} className={`${input} !h-10`} /></label>
-                  {draft.coveredCategoryIds.length > 0 && <label><span className="text-[10px] font-black uppercase text-slate-400">Other fees (TZS)</span><input type="number" value={sample.other} onChange={(e) => setSample({ ...sample, other: e.target.value })} className={`${input} !h-10`} /></label>}
+                  <label><span className="text-[10px] font-black uppercase text-slate-400">Invoice total (TZS)</span><input type="number" value={sample.split} onChange={(e) => setSample({ ...sample, split: e.target.value })} className={`${input} !h-10`} /></label>
                 </div>
                 {previewData?.errors.length ? (
                   <div className="mt-3 rounded border border-amber-200 bg-amber-50 p-3 text-xs font-bold text-amber-800"><p>To finish this plan:</p><ul className="mt-1 space-y-1">{previewData.errors.map((e) => <li key={e}>• {e}</li>)}</ul></div>

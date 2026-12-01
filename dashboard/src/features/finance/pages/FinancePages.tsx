@@ -40,9 +40,10 @@ import {
   Printer,
   RefreshCw,
   Lock,
+  Trash2,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { Navigate, NavLink, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   Area,
@@ -73,7 +74,6 @@ import {
   invoices,
   payments,
   receipts,
-  studentGroups,
 } from '../api/financeApi';
 import {
   useAssetSummary,
@@ -92,13 +92,16 @@ import {
   usePendingPaymentApprovals,
   usePayment,
   useReceipt as useReceiptById,
-  useStudentGroups,
   useCollectionSummary,
   useOutstandingBalances,
   useDeleteFeeAssignmentMutation,
   useCreateFeeStructureMutation,
   useUpdateFeeStructureMutation,
   useDeactivateFeeStructureMutation,
+  useActivateFeeStructureMutation,
+  useDeleteInvoicesMutation,
+  useLineDiscountMutation,
+  useLineWaiveMutation,
   useCreateAssetMutation,
   useUpdateAssetMutation,
   useCreateFeeCategoryMutation,
@@ -125,7 +128,6 @@ import {
 } from '../api/finance.hooks';
 import { useBankAccounts } from '../api/bankAccounting.hooks';
 import {
-  ActionPanel,
   AmountDisplay,
   AssetCard,
   AuditImmutableBanner,
@@ -691,16 +693,27 @@ const INV_TABS: { key: string; label: string; statuses?: string }[] = [
   { key: 'CANCELLED', label: 'Cancelled', statuses: 'CANCELLED,WAIVED' },
 ];
 
-function InvoiceLedgerTable({ rows, sort }: { rows: LedgerInvoice[]; sort?: import('../../../components/common/table').TableSort }) {
+function InvoiceLedgerTable({ rows, sort, selected, onToggle, onDelete }: {
+  rows: LedgerInvoice[];
+  sort?: import('../../../components/common/table').TableSort;
+  /** Tick boxes for picking invoices to delete */
+  selected?: Set<string>;
+  onToggle?: (id: string) => void;
+  onDelete?: (row: LedgerInvoice) => void;
+}) {
+  const picking = Boolean(selected && onToggle);
+  const base = sort
+    ? [{ label: 'Invoice #', key: 'invoiceNumber' }, 'Student', 'Class', 'Term', { label: 'Total', key: 'total' }, { label: 'Paid', key: 'paid' }, { label: 'Outstanding', key: 'outstanding' }, { label: 'Status', key: 'status' }, { label: 'Due Date', key: 'dueDate' }, '']
+    : ['Invoice #', 'Student', 'Class', 'Term', 'Total', 'Paid', 'Outstanding', 'Status', 'Due Date', ''];
   return (
-    <FinanceTable
-      columns={sort
-        ? [{ label: 'Invoice #', key: 'invoiceNumber' }, 'Student', 'Class', 'Term', { label: 'Total', key: 'total' }, { label: 'Paid', key: 'paid' }, { label: 'Outstanding', key: 'outstanding' }, { label: 'Status', key: 'status' }, { label: 'Due Date', key: 'dueDate' }, '']
-        : ['Invoice #', 'Student', 'Class', 'Term', 'Total', 'Paid', 'Outstanding', 'Status', 'Due Date', '']}
-      sort={sort}
-    >
+    <FinanceTable columns={picking ? [' ', ...base] : base} sort={sort}>
       {rows.map((inv) => (
         <tr key={inv.id} className="group bg-white transition even:bg-[#f7f9fb] hover:bg-[#eef5f8]" style={{ borderLeft: `3px solid ${statusRail(inv.status)}` }}>
+          {picking && (
+            <Td>
+              <input type="checkbox" aria-label={`Select ${inv.number}`} checked={selected!.has(inv.id)} onChange={() => onToggle!(inv.id)} className="h-4 w-4 accent-[#00334f]" />
+            </Td>
+          )}
           <Td>
             <NavLink className="font-black text-[#00334f] hover:underline" to={`/finance/invoices/${inv.id}`}>{inv.number}</NavLink>
           </Td>
@@ -718,11 +731,82 @@ function InvoiceLedgerTable({ rows, sort }: { rows: LedgerInvoice[]; sort?: impo
           <Td><FinanceStatusBadge status={inv.status} /></Td>
           <Td>{formatDate(inv.dueDate)}</Td>
           <Td>
-            <NavLink className="text-xs font-black text-[#00334f] opacity-0 transition group-hover:opacity-100 hover:underline" to={`/finance/invoices/${inv.id}`}>Inspect →</NavLink>
+            <div className="flex items-center justify-end gap-3">
+              <NavLink className="text-xs font-black text-[#00334f] opacity-0 transition group-hover:opacity-100 hover:underline" to={`/finance/invoices/${inv.id}`}>Inspect →</NavLink>
+              {onDelete && (
+                <button type="button" aria-label={`Delete ${inv.number}`} title="Delete invoice" onClick={() => onDelete(inv)} className="rounded p-1 text-[#94a3b8] transition hover:bg-red-50 hover:text-red-600">
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              )}
+            </div>
           </Td>
         </tr>
       ))}
     </FinanceTable>
+  );
+}
+
+/** Delete a whole class's invoices, or every invoice, optionally for one term only. */
+function BulkDeleteInvoices({ classes, terms, defaultClassId, defaultTermId, busy, onDelete, onClose }: {
+  classes: Array<{ id: string; name: string }>;
+  terms: Array<{ id: string; name: string; academicYearName?: string | null }>;
+  defaultClassId: string;
+  defaultTermId: string;
+  busy: boolean;
+  onDelete: (body: { scope: 'CLASS' | 'ALL'; classId?: string; termId?: string }) => void;
+  onClose: () => void;
+}) {
+  const [scope, setScope] = useState<'CLASS' | 'ALL'>(defaultClassId ? 'CLASS' : 'ALL');
+  const [classId, setClassId] = useState(defaultClassId);
+  const [termId, setTermId] = useState(defaultTermId);
+  const className = classes.find((c) => c.id === classId)?.name ?? '';
+  const term = terms.find((t) => t.id === termId);
+  const termText = term ? ` for ${term.name}${term.academicYearName ? ` ${term.academicYearName}` : ''}` : '';
+
+  const submit = () => {
+    if (scope === 'CLASS' && !classId) { toast('Choose the class', 'error'); return; }
+    const what = scope === 'CLASS' ? `all invoices of ${className}${termText}` : `ALL invoices${termText}`;
+    if (!window.confirm(`Delete ${what}?`)) return;
+    onDelete({ scope, classId: scope === 'CLASS' ? classId : undefined, termId: termId || undefined });
+  };
+
+  return (
+    <div className="rounded-lg border border-red-200 bg-white p-5">
+      <div className="mb-4 flex items-center justify-between">
+        <h3 className="font-display text-base font-black text-red-700">Delete invoices</h3>
+        <button type="button" aria-label="Close" onClick={onClose} className="text-[#64748b] hover:text-[#0f172a]"><X className="h-4 w-4" /></button>
+      </div>
+      <div className="mb-4 flex flex-wrap gap-2">
+        {([['CLASS', 'One class'], ['ALL', 'All invoices']] as const).map(([key, label]) => (
+          <button key={key} type="button" onClick={() => setScope(key)}
+            className={`rounded px-3 py-1.5 text-[11px] font-black uppercase tracking-wider transition ${scope === key ? 'bg-red-600 text-white' : 'border border-[#d5dde6] bg-white text-[#64748b] hover:bg-red-50'}`}>
+            {label}
+          </button>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-end gap-3">
+        {scope === 'CLASS' && (
+          <label className="block">
+            <span className="text-[10px] font-black uppercase tracking-widest text-[#64748b]">Class</span>
+            <select value={classId} onChange={(e) => setClassId(e.target.value)} className={`mt-1 ${selectClass}`} aria-label="Class to delete">
+              <option value="">Choose class…</option>
+              {classes.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select>
+          </label>
+        )}
+        <label className="block">
+          <span className="text-[10px] font-black uppercase tracking-widest text-[#64748b]">Term</span>
+          <select value={termId} onChange={(e) => setTermId(e.target.value)} className={`mt-1 ${selectClass}`} aria-label="Term to delete">
+            <option value="">All terms</option>
+            {terms.map((t) => <option key={t.id} value={t.id}>{t.academicYearName ? `${t.name} · ${t.academicYearName}` : t.name}</option>)}
+          </select>
+        </label>
+        <Button className="rounded bg-red-600 hover:bg-red-700 hover:shadow-none" disabled={busy} onClick={submit}>
+          <Trash2 className="h-4 w-4" /> {busy ? 'Deleting…' : 'Delete'}
+        </Button>
+        <Button variant="secondary" className="rounded" onClick={onClose}>Cancel</Button>
+      </div>
+    </div>
   );
 }
 
@@ -756,6 +840,28 @@ export function InvoiceListPage() {
     count: t.key === 'CANCELLED' ? (counts.CANCELLED ?? 0) + (counts.WAIVED ?? 0) : (counts[t.key] ?? 0),
   }));
 
+  const deleteMutation = useDeleteInvoicesMutation();
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkOpen, setBulkOpen] = useState(false);
+  const toggle = (id: string) => setSelected((prev) => { const next = new Set(prev); if (next.has(id)) next.delete(id); else next.add(id); return next; });
+  const pageIds = (data?.items ?? []).map((i) => i.id);
+  const allOnPage = pageIds.length > 0 && pageIds.every((id) => selected.has(id));
+  const runDelete = (body: Parameters<typeof deleteMutation.mutate>[0], after?: () => void) =>
+    deleteMutation.mutate(body, {
+      onSuccess: (r) => {
+        toast(`${r?.deleted ?? 0} invoice${r?.deleted === 1 ? '' : 's'} deleted`, 'success');
+        setSelected(new Set());
+        after?.();
+      },
+      onError: (e) => toast(errorMessage(e, 'Failed to delete invoices'), 'error'),
+    });
+  const deleteOne = (row: LedgerInvoice) => {
+    if (window.confirm(`Delete invoice ${row.number} for ${row.student || 'this student'}?`)) runDelete({ scope: 'SELECTED', invoiceIds: [row.id] });
+  };
+  const deleteSelected = () => {
+    if (window.confirm(`Delete the ${selected.size} selected invoice${selected.size === 1 ? '' : 's'}?`)) runDelete({ scope: 'SELECTED', invoiceIds: [...selected] });
+  };
+
   return (
     <FinanceWorkspaceShell title="Invoice Ledger" eyebrow="Find, filter, inspect every invoice">
       <FinanceBreadcrumb crumbs={[{ label: 'Finance', to: '/finance' }, { label: 'Invoices' }]} />
@@ -780,7 +886,32 @@ export function InvoiceListPage() {
         <NavLink to="/finance/invoices/generate" className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#00334f] px-4 text-sm font-black text-white transition-colors hover:bg-[#001e30]">
           <Plus className="h-4 w-4" /> Generate
         </NavLink>
+        <button type="button" onClick={() => setBulkOpen((v) => !v)} className="inline-flex h-10 items-center gap-2 rounded-lg border border-red-200 bg-white px-4 text-sm font-black text-red-600 transition-colors hover:bg-red-50">
+          <Trash2 className="h-4 w-4" /> Delete invoices
+        </button>
       </div>
+
+      {bulkOpen && (
+        <BulkDeleteInvoices
+          classes={data?.facets.classes ?? []}
+          terms={data?.facets.terms ?? []}
+          defaultClassId={classFilter}
+          defaultTermId={termFilter}
+          busy={deleteMutation.isPending}
+          onDelete={(body) => runDelete(body, () => setBulkOpen(false))}
+          onClose={() => setBulkOpen(false)}
+        />
+      )}
+
+      {selected.size > 0 && (
+        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5">
+          <span className="text-sm font-black text-red-700">{selected.size} selected</span>
+          <Button className="rounded bg-red-600 py-1.5 text-xs hover:bg-red-700 hover:shadow-none" disabled={deleteMutation.isPending} onClick={deleteSelected}>
+            <Trash2 className="h-3.5 w-3.5" /> {deleteMutation.isPending ? 'Deleting…' : 'Delete selected'}
+          </Button>
+          <button type="button" className="text-xs font-black text-[#64748b] hover:underline" onClick={() => setSelected(new Set())}>Clear</button>
+        </div>
+      )}
 
       <LedgerTabs tabs={tabs} active={statusTab} onChange={changed(setStatusTab)} />
 
@@ -794,7 +925,16 @@ export function InvoiceListPage() {
         <EmptyState title="No matching invoices" description="Try adjusting your search or filters." />
       ) : (
         <div className={isFetching ? 'opacity-70 transition-opacity' : 'transition-opacity'}>
-          <InvoiceLedgerTable rows={data.items} sort={view.sort} />
+          <div className="mb-2 flex justify-end">
+            <button
+              type="button"
+              className="text-xs font-black text-[#00334f] hover:underline"
+              onClick={() => setSelected((prev) => { const next = new Set(prev); pageIds.forEach((id) => (allOnPage ? next.delete(id) : next.add(id))); return next; })}
+            >
+              {allOnPage ? 'Unselect this page' : 'Select this page'}
+            </button>
+          </div>
+          <InvoiceLedgerTable rows={data.items} sort={view.sort} selected={selected} onToggle={toggle} onDelete={deleteOne} />
           <LedgerPager page={data.meta.page} totalPages={data.meta.totalPages} total={data.meta.total} limit={view.limit} noun="invoices" onPage={setPage} onLimit={view.setLimit} />
         </div>
       )}
@@ -937,6 +1077,7 @@ export function InvoiceDetailPage() {
   const { id } = useParams();
   const { data: apiInvoice, isLoading } = useInvoiceById(id ?? '') as unknown as { data: (typeof invoices)[number] | undefined; isLoading: boolean; isError: boolean };
   const cancelMutation   = useCancelInvoiceMutation();
+  const deleteMutation   = useDeleteInvoicesMutation();
   const discountMutation = useApplyInvoiceDiscountMutation();
   const waiveMutation    = useWaiveInvoiceMutation();
   const [showFeeReview, setShowFeeReview] = useState(false);
@@ -997,6 +1138,17 @@ export function InvoiceDetailPage() {
       {
         onSuccess: () => { toast('Balance waived', 'warning'); setActiveAction(null); setWaiveForm({ reason: '' }); },
         onError: (e) => toast(errorMessage(e, 'Failed to waive balance'), 'error'),
+      },
+    );
+  };
+
+  const handleDelete = () => {
+    if (!window.confirm(`Delete invoice ${invoice.number} for ${invoice.student}?`)) return;
+    deleteMutation.mutate(
+      { scope: 'SELECTED', invoiceIds: [invoice.id] },
+      {
+        onSuccess: () => { toast(`Invoice ${invoice.number} deleted`, 'success'); navigate('/finance/invoices'); },
+        onError: (e) => toast(errorMessage(e, 'Failed to delete invoice'), 'error'),
       },
     );
   };
@@ -1197,19 +1349,7 @@ export function InvoiceDetailPage() {
             </div>
           )}
 
-          <FinanceTable columns={['Category', 'Mandatory', 'Amount']} minWidth={640}>
-            {invoice.lineItems.map((item) => (
-              <tr key={item.category} className="even:bg-[#f7f9fb]">
-                <Td>{item.category}</Td>
-                <Td>
-                  <Badge tone={item.mandatory ? 'emerald' : 'amber'}>
-                    {item.mandatory ? 'mandatory' : 'optional'}
-                  </Badge>
-                </Td>
-                <Td amount><AmountDisplay amount={item.amount} /></Td>
-              </tr>
-            ))}
-          </FinanceTable>
+          <InvoiceFeeLines invoice={invoice} />
           <PaymentTable rows={invoicePayments} />
         </div>
 
@@ -1221,6 +1361,8 @@ export function InvoiceDetailPage() {
           onDiscount={() => { setActiveAction((a) => a === 'discount' ? null : 'discount'); }}
           onWaive={() => { setActiveAction((a) => a === 'waive' ? null : 'waive'); }}
           onCancel={() => { setActiveAction((a) => a === 'cancel' ? null : 'cancel'); }}
+          onDelete={handleDelete}
+          deleting={deleteMutation.isPending}
           canCancel={!hasConfirmedPayment}
           isPending={isPending}
         />
@@ -1238,6 +1380,14 @@ export function StudentLedgerPage() {
   const { data: receiptLedger } = useReceiptLedger({ page: 1, limit: 100, studentId: studentId ?? '' }, { enabled: Boolean(studentId) });
   const navigate = useNavigate();
   const [statementBusy, setStatementBusy] = useState(false);
+  const deleteInvoices = useDeleteInvoicesMutation();
+  const deleteStudentInvoices = (body: Parameters<typeof deleteInvoices.mutate>[0], question: string) => {
+    if (!window.confirm(question)) return;
+    deleteInvoices.mutate(body, {
+      onSuccess: (r) => toast(`${r?.deleted ?? 0} invoice${r?.deleted === 1 ? '' : 's'} deleted`, 'success'),
+      onError: (e) => toast(errorMessage(e, 'Failed to delete invoices'), 'error'),
+    });
+  };
 
   type LedgerTab = 'invoices' | 'payments' | 'receipts';
   const [activeTab, setActiveTab] = useState<LedgerTab>('invoices');
@@ -1387,7 +1537,22 @@ export function StudentLedgerPage() {
         !studentInvoices.length ? (
           <EmptyState title="No invoices" description="No invoices have been generated for this student yet." />
         ) : (
-          <InvoiceLedgerTable rows={studentInvoices} />
+          <>
+            <div className="flex justify-end">
+              <Button
+                variant="secondary"
+                className="rounded border-red-200 py-1.5 text-xs text-red-600 hover:bg-red-50"
+                disabled={deleteInvoices.isPending || !studentId}
+                onClick={() => deleteStudentInvoices({ scope: 'STUDENT', studentId: studentId! }, `Delete all ${studentInvoices.length} invoice${studentInvoices.length === 1 ? '' : 's'} of this student?`)}
+              >
+                <Trash2 className="h-3.5 w-3.5" /> {deleteInvoices.isPending ? 'Deleting…' : 'Delete all invoices of this student'}
+              </Button>
+            </div>
+            <InvoiceLedgerTable
+              rows={studentInvoices}
+              onDelete={(row) => deleteStudentInvoices({ scope: 'SELECTED', invoiceIds: [row.id] }, `Delete invoice ${row.number}?`)}
+            />
+          </>
         )
       )}
       {activeTab === 'payments' && (
@@ -2901,15 +3066,25 @@ function FeeCategoryForm({ title, mode }: { title: string; mode: 'create' | 'edi
 
 export function FeeStructuresPage() {
   const { data: apiStructures = [] as typeof feeStructures } = useFeeStructures() as unknown as { data: typeof feeStructures };
-  const { data: apiGroups = [] as typeof studentGroups } = useStudentGroups() as unknown as { data: typeof studentGroups };
   const deactivateMutation = useDeactivateFeeStructureMutation();
-  const [deactivating, setDeactivating] = useState<string | null>(null);
+  const activateMutation = useActivateFeeStructureMutation();
+  const [busy, setBusy] = useState<string | null>(null);
 
   const handleDeactivate = (id: string) => {
-    setDeactivating(id);
+    setBusy(id);
     deactivateMutation.mutate(id, {
-      onSuccess: () => { toast('Fee structure deactivated', 'warning'); setDeactivating(null); },
-      onError: (e) => { toast(errorMessage(e, 'Failed to deactivate structure'), 'error'); setDeactivating(null); },
+      onSuccess: () => { toast('Fee structure deactivated', 'warning'); setBusy(null); },
+      onError: (e) => { toast(errorMessage(e, 'Failed to deactivate structure'), 'error'); setBusy(null); },
+    });
+  };
+  const handleActivate = (id: string) => {
+    setBusy(id);
+    activateMutation.mutate(id, {
+      onSuccess: (row) => {
+        toast(row?.replaced ? 'Fee structure activated. The other active price for the same fee was deactivated.' : 'Fee structure activated', 'success');
+        setBusy(null);
+      },
+      onError: (e) => { toast(errorMessage(e, 'Failed to activate structure'), 'error'); setBusy(null); },
     });
   };
   const { data: termList = [] } = useFinanceTerms();
@@ -2919,6 +3094,8 @@ export function FeeStructuresPage() {
     if (label && structure.active) acc[label] = (acc[label] ?? 0) + 1;
     return acc;
   }, {});
+  // Active prices first, then the switched-off ones.
+  const ordered = [...apiStructures].sort((a, b) => Number(!!b.active) - Number(!!a.active));
 
   return (
     <FinanceWorkspaceShell title="Fee Structures" eyebrow="Class and term pricing">
@@ -2932,48 +3109,36 @@ export function FeeStructuresPage() {
           </div>
         ))}
       </div>
-      <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
-        <FinanceTable columns={['Group Code', 'Name', 'Members', 'Fee Target', 'Status']} minWidth={760}>
-          {apiGroups.map((group) => (
-            <tr key={group.id} className="even:bg-[#f7f9fb]">
-              <Td>{group.code}</Td>
-              <Td>{group.name}</Td>
-              <Td>{group.members}</Td>
-              <Td>{group.feeTarget}</Td>
-              <Td><FinanceStatusBadge status="ACTIVE" /></Td>
-            </tr>
-          ))}
-        </FinanceTable>
-        <ActionPanel
-          title="Student Group Targeting"
-          items={[
-            'Create group: BOARDER, DAY_SCHOLAR, SCIENCE_COMBINATIONS',
-            'Assign students into billing groups',
-            'Preview group fees before invoice generation',
-            'Audit every group membership change',
-          ]}
-        />
-      </div>
-      <FinanceTable columns={['Category', 'Target', 'Residence', 'Stage', 'Group', 'Amount', 'Term', 'Status', 'Actions']} minWidth={1060}>
-        {apiStructures.map((structure) => (
+      <FinanceTable columns={['Category', 'Target', 'Residence', 'Stage', 'Level', 'Amount', 'Term', 'Status', 'Actions']} minWidth={1060}>
+        {ordered.map((structure) => (
           <tr key={structure.id} className="even:bg-[#f7f9fb]">
             <Td>{structure.category}</Td>
             <Td>{structure.className || '—'}</Td>
             <Td><Badge tone={(structure as unknown as { residenceType?: string }).residenceType ? 'blue' : 'slate'}>{(structure as unknown as { residenceType?: string }).residenceType?.replace('_', ' ') || 'All students'}</Badge></Td>
             <Td>{structure.educationStage ? structure.educationStage.replaceAll('_', ' ') : '—'}</Td>
-            <Td>{structure.studentGroup || (structure.classLevel ? `Level ${structure.classLevel}` : '—')}</Td>
+            <Td>{structure.classLevel ? `Level ${structure.classLevel}` : structure.studentGroup || '—'}</Td>
             <Td amount><AmountDisplay amount={structure.amount} /></Td>
             <Td>{structure.effectiveTerm || termName((structure as unknown as { termId?: string }).termId) || 'All terms'}</Td>
             <Td><FinanceStatusBadge status={structure.active ? 'ACTIVE' : 'INACTIVE'} /></Td>
             <Td>
-              <Button
-                variant="secondary"
-                className="rounded py-1.5 text-xs"
-                disabled={deactivating === structure.id}
-                onClick={() => { if (window.confirm(`Deactivate the ${structure.category} fee for ${structure.className || 'this target'}? New invoices will stop using it.`)) handleDeactivate(structure.id); }}
-              >
-                {deactivating === structure.id ? '…' : 'Deactivate'}
-              </Button>
+              {structure.active ? (
+                <Button
+                  variant="secondary"
+                  className="rounded py-1.5 text-xs"
+                  disabled={busy === structure.id}
+                  onClick={() => { if (window.confirm(`Deactivate the ${structure.category} fee for ${structure.className || 'this target'}? New invoices will stop using it.`)) handleDeactivate(structure.id); }}
+                >
+                  {busy === structure.id ? '…' : 'Deactivate'}
+                </Button>
+              ) : (
+                <Button
+                  className="rounded bg-[#00334f] py-1.5 text-xs hover:bg-[#001e30] hover:shadow-none"
+                  disabled={busy === structure.id}
+                  onClick={() => handleActivate(structure.id)}
+                >
+                  {busy === structure.id ? '…' : 'Activate'}
+                </Button>
+              )}
             </Td>
           </tr>
         ))}
@@ -3512,7 +3677,7 @@ export function CreateFeeStructurePage() {
   const { data: years = [] } = useFinanceAcademicYears();
   const { data: terms = [] } = useFinanceTerms();
 
-  const [mode, setMode] = useState<'class' | 'stage' | 'group'>('class');
+  const [mode, setMode] = useState<'class' | 'stage'>('class');
   const [categoryId, setCategoryId] = useState('');
   const [academicYearId, setAcademicYearId] = useState('');
   const [termId, setTermId] = useState('');
@@ -3520,7 +3685,6 @@ export function CreateFeeStructurePage() {
   const [selectedClasses, setSelectedClasses] = useState<string[]>([]);
   const [educationStage, setEducationStage] = useState('O_LEVEL');
   const [classLevel, setClassLevel] = useState('');
-  const [studentGroup, setStudentGroup] = useState('');
   const [residenceType, setResidenceType] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -3558,11 +3722,8 @@ export function CreateFeeStructurePage() {
           ? [{ ...base, educationStage: target.educationStage, classLevel: target.classLevel }]
           : target.classIds.map((classId) => ({ ...base, classId }));
       });
-    } else if (mode === 'stage') {
-      payloads = [{ ...base, educationStage, classLevel: classLevel ? Number(classLevel) : undefined }];
     } else {
-      if (!studentGroup) { toast('Select a student group', 'error'); return; }
-      payloads = [{ ...base, studentGroup }];
+      payloads = [{ ...base, educationStage, classLevel: classLevel ? Number(classLevel) : undefined }];
     }
 
     setSubmitting(true);
@@ -3587,7 +3748,7 @@ export function CreateFeeStructurePage() {
             <FileSpreadsheet className="h-5 w-5 text-[#00334f]" />
             <div>
               <h2 className="font-display text-xl font-black text-[#00334f]">Create Fee Structure</h2>
-              <p className="text-sm font-semibold text-[#64748b]">Set one price per class level (every stream pays the same), for a whole stage, or for a student group.</p>
+              <p className="text-sm font-semibold text-[#64748b]">Set one price per class level (every stream pays the same) or for a whole stage.</p>
             </div>
           </div>
 
@@ -3631,7 +3792,7 @@ export function CreateFeeStructurePage() {
           <div className="mt-6">
             <span className={cap}>Apply to</span>
             <div className="mt-2 flex flex-wrap gap-2">
-              {([['class', 'Class levels'], ['stage', 'Whole stage'], ['group', 'Student group']] as const).map(([m, lbl]) => (
+              {([['class', 'Class levels'], ['stage', 'Whole stage']] as const).map(([m, lbl]) => (
                 <button type="button" key={m} onClick={() => setMode(m)}
                   className={`rounded px-3 py-1.5 text-[11px] font-black uppercase tracking-wider transition ${mode === m ? 'bg-[#00334f] text-white' : 'border border-[#d5dde6] bg-white text-[#64748b] hover:bg-[#eef5f8]'}`}>
                   {lbl}
@@ -3683,15 +3844,6 @@ export function CreateFeeStructurePage() {
             </div>
           )}
 
-          {mode === 'group' && (
-            <div className="mt-4">
-              <label className="block max-w-sm">
-                <span className={cap}>Student Group Code</span>
-                <input value={studentGroup} onChange={(e) => setStudentGroup(e.target.value)} className={sel} placeholder="e.g. BOARDING" />
-              </label>
-            </div>
-          )}
-
           <div className="mt-6 flex gap-2">
             <Button type="submit" className="rounded bg-[#00334f] hover:bg-[#001e30] hover:shadow-none" disabled={submitting}>
               <Send className="h-4 w-4" /> {submitting ? 'Creating…' : mode === 'class' && selectedClasses.length > 1 ? `Create ${selectedClasses.length} Prices` : 'Create Structure'}
@@ -3702,7 +3854,7 @@ export function CreateFeeStructurePage() {
         <SideSummary title="Impact Preview" items={[
           ['Category', categoryId ? (apiCategories.find((c) => c.id === categoryId)?.name ?? '—') : '—'],
           ['Amount', amount ? formatTZS(Number(amount)) : '—'],
-          ['Applies to', mode === 'class' ? `${selectedClasses.length} class level(s)` : mode === 'stage' ? `${educationStage.replaceAll('_', ' ')}${classLevel ? ` · L${classLevel}` : ''}` : (studentGroup || 'group')],
+          ['Applies to', mode === 'class' ? `${selectedClasses.length} class level(s)` : `${educationStage.replaceAll('_', ' ')}${classLevel ? ` · L${classLevel}` : ''}`],
           ['Residence', residenceType ? residenceType.replace('_', ' ') : 'All students'],
           ['Term', termId ? (yearTerms.find((t) => t.id === termId)?.name ?? '—') : 'Annual'],
         ]} />
@@ -5670,7 +5822,113 @@ function Timeline({ rows, times }: { rows: string[]; times?: string[] }) {
   );
 }
 
-function InvoiceActionPanel({ invoice, onRecordPayment, onDownloadPdf, onRegenPdf, onDiscount, onWaive, onCancel, canCancel = true, isPending }: {
+/** The fees on one invoice, each with its own discount and waiver. */
+function InvoiceFeeLines({ invoice }: { invoice: (typeof invoices)[number] }) {
+  const discountLine = useLineDiscountMutation();
+  const waiveLine = useLineWaiveMutation();
+  const [editing, setEditing] = useState<{ lineId: string; kind: 'discount' | 'waive' } | null>(null);
+  const [amount, setAmount] = useState('');
+  const [reason, setReason] = useState('');
+  const closed = ['CANCELLED', 'WAIVED', 'VOID'].includes(String(invoice.status));
+  const busy = discountLine.isPending || waiveLine.isPending;
+  const input = 'h-10 w-full rounded border border-[#d5dde6] bg-white px-3 text-sm font-semibold outline-none focus:border-[#00334f]';
+
+  const open = (lineId: string, kind: 'discount' | 'waive', current = '') => {
+    setEditing((e) => (e?.lineId === lineId && e.kind === kind ? null : { lineId, kind }));
+    setAmount(current);
+    setReason('');
+  };
+  const done = (message: string) => { toast(message, 'success'); setEditing(null); setAmount(''); setReason(''); };
+  const fail = (fallback: string) => (e: unknown) => toast(errorMessage(e, fallback), 'error');
+
+  const saveDiscount = (lineId: string) => {
+    if (amount === '' || Number(amount) < 0) { toast('Enter the discount amount (0 removes it)', 'error'); return; }
+    if (!reason.trim()) { toast('A reason is required', 'error'); return; }
+    discountLine.mutate({ invoiceId: invoice.id, lineId, discountAmount: String(Number(amount)), discountReason: reason.trim() }, {
+      onSuccess: () => done(Number(amount) > 0 ? 'Discount applied to this fee' : 'Discount removed'),
+      onError: fail('Failed to apply discount'),
+    });
+  };
+  const saveWaiver = (lineId: string) => {
+    if (!reason.trim()) { toast('A reason is required', 'error'); return; }
+    waiveLine.mutate({ invoiceId: invoice.id, lineId, waiverReason: reason.trim() }, {
+      onSuccess: () => done('Fee waived'),
+      onError: fail('Failed to waive this fee'),
+    });
+  };
+  const restore = (lineId: string) => {
+    waiveLine.mutate({ invoiceId: invoice.id, lineId, restore: true }, {
+      onSuccess: () => done('Waiver removed'),
+      onError: fail('Failed to remove the waiver'),
+    });
+  };
+
+  return (
+    <FinanceTable columns={['Fee', 'Amount', 'Discount', 'Waived', 'Charged', '']} minWidth={760}>
+      {invoice.lineItems.map((item) => {
+        const lineId = item.id ?? '';
+        const discount = item.discountAmount ?? 0;
+        const waived = item.waivedAmount ?? 0;
+        const charged = Math.max(0, item.amount - discount - waived);
+        const isEditing = editing?.lineId === lineId;
+        return (
+          <Fragment key={lineId || item.category}>
+            <tr className="even:bg-[#f7f9fb]">
+              <Td>
+                <span className="font-black text-[#0f172a]">{item.category}</span>
+                {item.discountReason && <div className="text-[11px] text-[#64748b]">Discount: {item.discountReason}</div>}
+                {item.waiverReason && <div className="text-[11px] text-[#64748b]">Waived: {item.waiverReason}</div>}
+              </Td>
+              <Td amount><AmountDisplay amount={item.amount} /></Td>
+              <Td amount>{discount > 0 ? <AmountDisplay amount={-discount} /> : '—'}</Td>
+              <Td amount>{waived > 0 ? <AmountDisplay amount={-waived} /> : '—'}</Td>
+              <Td amount><AmountDisplay amount={charged} /></Td>
+              <Td>
+                {!closed && lineId && (
+                  <div className="flex justify-end gap-1.5">
+                    <Button variant="secondary" className="rounded px-2.5 py-1 text-xs" disabled={busy} onClick={() => open(lineId, 'discount', discount ? String(discount) : '')}>Discount</Button>
+                    {waived > 0 ? (
+                      <Button variant="secondary" className="rounded px-2.5 py-1 text-xs" disabled={busy} onClick={() => restore(lineId)}>Undo waiver</Button>
+                    ) : (
+                      <Button variant="secondary" className="rounded px-2.5 py-1 text-xs" disabled={busy || charged <= 0} onClick={() => open(lineId, 'waive')}>Waive</Button>
+                    )}
+                  </div>
+                )}
+              </Td>
+            </tr>
+            {isEditing && editing && (
+              <tr className="bg-[#f7f9fb]">
+                <td colSpan={6} className="px-4 py-3">
+                  <div className="flex flex-wrap items-end gap-3">
+                    {editing.kind === 'discount' && (
+                      <label className="block w-44">
+                        <span className="text-[10px] font-black uppercase tracking-widest text-[#64748b]">Discount on {item.category} (TZS)</span>
+                        <input type="number" min="0" value={amount} onChange={(e) => setAmount(e.target.value)} className={`mt-1 ${input}`} placeholder="e.g. 100000" />
+                      </label>
+                    )}
+                    <label className="block min-w-[220px] flex-1">
+                      <span className="text-[10px] font-black uppercase tracking-widest text-[#64748b]">Reason</span>
+                      <input value={reason} onChange={(e) => setReason(e.target.value)} className={`mt-1 ${input}`} placeholder={editing.kind === 'discount' ? 'e.g. Sibling discount' : 'e.g. Board approved'} />
+                    </label>
+                    {editing.kind === 'waive' && (
+                      <p className="pb-2.5 text-xs font-semibold text-[#64748b]">Waives what is still owed on {item.category}.</p>
+                    )}
+                    <Button className="rounded bg-[#00334f] hover:bg-[#001e30] hover:shadow-none" disabled={busy} onClick={() => (editing.kind === 'discount' ? saveDiscount(lineId) : saveWaiver(lineId))}>
+                      {busy ? 'Saving…' : editing.kind === 'discount' ? 'Save discount' : 'Waive fee'}
+                    </Button>
+                    <Button variant="secondary" className="rounded" onClick={() => setEditing(null)}>Cancel</Button>
+                  </div>
+                </td>
+              </tr>
+            )}
+          </Fragment>
+        );
+      })}
+    </FinanceTable>
+  );
+}
+
+function InvoiceActionPanel({ invoice, onRecordPayment, onDownloadPdf, onRegenPdf, onDiscount, onWaive, onCancel, onDelete, deleting = false, canCancel = true, isPending }: {
   invoice: (typeof invoices)[number];
   onRecordPayment: () => void;
   onDownloadPdf: () => void;
@@ -5678,6 +5936,8 @@ function InvoiceActionPanel({ invoice, onRecordPayment, onDownloadPdf, onRegenPd
   onDiscount: () => void;
   onWaive: () => void;
   onCancel: () => void;
+  onDelete?: () => void;
+  deleting?: boolean;
   canCancel?: boolean;
   isPending: boolean;
 }) {
@@ -5720,6 +5980,11 @@ function InvoiceActionPanel({ invoice, onRecordPayment, onDownloadPdf, onRegenPd
               Cancel blocked — payments exist on this invoice
             </div>
           ) : null}
+          {onDelete && (
+            <Button variant="secondary" className="w-full justify-between rounded border-red-200 text-red-600 hover:bg-red-50" onClick={onDelete} disabled={deleting}>
+              <span className="flex items-center gap-2"><Trash2 className="h-4 w-4" />{deleting ? 'Deleting…' : 'Delete invoice'}</span><ArrowRight className="h-4 w-4" />
+            </Button>
+          )}
         </div>
       </div>
     </div>

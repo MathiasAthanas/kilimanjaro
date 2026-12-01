@@ -27,6 +27,8 @@ import { FinanceSettingsService } from '../finance-settings/finance-settings.ser
 import { selectApplicableStructures } from '../fee-structures/fee-matching';
 import { ApplyFeeRecalculationDto } from './dto/apply-fee-recalculation.dto';
 import { allocatePaid } from '../payment-plans/plan-schedule';
+import { fromCents, invoiceTotalCents, lineAdjustmentsCents, lineNetCents, pdfRows, toCents } from './invoice-lines';
+import { DeleteInvoicesDto } from './dto/delete-invoices.dto';
 
 type InvoiceGenerationJob = {
   status: 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED';
@@ -91,15 +93,11 @@ export class InvoicesService {
         },
       }),
     ]);
-    let remaining = Number(invoice.paidAmount);
-    const lineItems = invoice.lineItems.map((item) => {
-      const amount = Number(item.amount);
-      const paid = Math.min(remaining, amount);
-      remaining -= paid;
-      return { name: item.feeCategoryName, amount, paid, balance: amount - paid };
-    });
-    const discount = Number(invoice.discountAmount ?? 0);
-    if (discount > 0) lineItems.push({ name: 'Discount', amount: -discount, paid: 0, balance: -discount });
+    const lineItems = pdfRows(
+      [...invoice.lineItems].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()),
+      invoice.discountAmount,
+      invoice.paidAmount,
+    );
     const paidSoFar = Number(invoice.paidAmount);
     const schedule = allocatePaid(installments.map((r) => ({ ...r, amount: Number(r.amount) })), paidSoFar);
     return {
@@ -646,16 +644,32 @@ export class InvoicesService {
       feeCategoryId: line.feeCategoryId,
       feeCategoryName: line.feeCategoryName,
       amount: line.amount.toString(),
+      discountAmount: line.discountAmount.toString(),
+      discountReason: line.discountReason,
+      waivedAmount: line.waivedAmount.toString(),
+      waiverReason: line.waiverReason,
       currency: line.currency,
     }));
-    const proposedLines = applicable.map((structure) => ({
-      feeStructureId: structure.id,
-      feeCategoryId: structure.feeCategoryId,
-      feeCategoryName: structure.feeCategory.name,
-      amount: structure.amount.toString(),
-      currency: structure.currency,
-      residenceType: structure.residenceType,
-    }));
+    // A discount or waiver given on a fee stays on that fee when its price changes (never more than the new price).
+    const adjustmentsByCategory = new Map(invoice.lineItems.map((line) => [line.feeCategoryId, line]));
+    const proposedLines = applicable.map((structure) => {
+      const prior = adjustmentsByCategory.get(structure.feeCategoryId);
+      const amountCents = toCents(structure.amount);
+      const discountCents = Math.min(toCents(prior?.discountAmount), amountCents);
+      const waivedCents = Math.min(toCents(prior?.waivedAmount), amountCents - discountCents);
+      return {
+        feeStructureId: structure.id,
+        feeCategoryId: structure.feeCategoryId,
+        feeCategoryName: structure.feeCategory.name,
+        amount: structure.amount.toString(),
+        discountAmount: String(fromCents(discountCents)),
+        discountReason: discountCents > 0 ? prior?.discountReason ?? null : null,
+        waivedAmount: String(fromCents(waivedCents)),
+        waiverReason: waivedCents > 0 ? prior?.waiverReason ?? null : null,
+        currency: structure.currency,
+        residenceType: structure.residenceType,
+      };
+    });
     const currentByCategory = new Map(currentLines.map((line) => [line.feeCategoryId, line]));
     const proposedByCategory = new Map(proposedLines.map((line) => [line.feeCategoryId, line]));
     const additions = proposedLines.filter((line) => !currentByCategory.has(line.feeCategoryId));
@@ -665,7 +679,7 @@ export class InvoicesService {
       return current && current.amount !== line.amount ? [{ ...line, previousAmount: current.amount }] : [];
     });
     const proposedSubtotal = proposedLines.reduce((sum, line) => sum.plus(line.amount), new Prisma.Decimal(0));
-    const proposedTotal = Prisma.Decimal.max(proposedSubtotal.minus(invoice.discountAmount), new Prisma.Decimal(0));
+    const proposedTotal = this.decimal(fromCents(invoiceTotalCents(proposedLines, invoice.discountAmount)));
     const proposedBalance = proposedTotal.minus(invoice.paidAmount);
     const blockedReasons: string[] = [];
     const safeStatuses: InvoiceStatus[] = [InvoiceStatus.DRAFT, InvoiceStatus.ISSUED, InvoiceStatus.PARTIALLY_PAID, InvoiceStatus.OVERDUE];
@@ -745,6 +759,11 @@ export class InvoicesService {
             feeCategoryId: line.feeCategoryId,
             feeCategoryName: line.feeCategoryName,
             amount: this.decimal(line.amount),
+            discountAmount: this.decimal(line.discountAmount),
+            discountReason: line.discountReason,
+            waivedAmount: this.decimal(line.waivedAmount),
+            waiverReason: line.waiverReason,
+            ...(Number(line.waivedAmount) > 0 ? { waivedAt: new Date(), waivedById: user.id } : {}),
             currency: line.currency,
           },
         });
@@ -829,15 +848,19 @@ export class InvoicesService {
   async applyDiscount(id: string, discountAmount: string, discountReason: string, user: RequestUser) {
     const invoice = await this.byId(id, user);
     if (!discountReason?.trim()) throw new BadRequestException('A reason is required for a discount');
-    this.assertOpen(invoice);
+    if (([InvoiceStatus.CANCELLED, InvoiceStatus.WAIVED] as InvoiceStatus[]).includes(invoice.status)) {
+      throw new BadRequestException(`Invoice ${invoice.invoiceNumber} is ${invoice.status.toLowerCase()} and can no longer be changed`);
+    }
     const discount = this.decimal(discountAmount);
-    // The discount replaces any earlier one, and can never push the balance below zero.
-    const maxDiscount = invoice.subtotal.minus(invoice.paidAmount);
+    // The discount replaces any earlier one and works on what is left after the fee-line discounts and waivers.
+    // It can be given after payments started, but never below what has already been paid.
+    const afterLines = invoice.subtotal.minus(this.decimal(fromCents(lineAdjustmentsCents(invoice.lineItems))));
+    const maxDiscount = Prisma.Decimal.max(afterLines.minus(invoice.paidAmount), new Prisma.Decimal(0));
     if (discount.lt(0) || discount.gt(maxDiscount)) {
       throw new BadRequestException(`Invalid discount amount — maximum allowable discount is ${maxDiscount.toString()}`);
     }
 
-    const total = invoice.subtotal.minus(discount);
+    const total = afterLines.minus(discount);
     const outstanding = total.minus(invoice.paidAmount);
     const status = this.status(total, invoice.paidAmount, invoice.dueDate);
 
@@ -926,6 +949,184 @@ export class InvoicesService {
       newValue: updated,
     });
     return updated;
+  }
+
+  /** The line of an invoice the caller may change, with the invoice it belongs to. */
+  private async lineFor(invoiceId: string, lineId: string, user: RequestUser) {
+    const invoice = await this.byId(invoiceId, user);
+    if (([InvoiceStatus.CANCELLED, InvoiceStatus.WAIVED] as InvoiceStatus[]).includes(invoice.status)) {
+      throw new BadRequestException(`Invoice ${invoice.invoiceNumber} is ${invoice.status.toLowerCase()} and can no longer be changed`);
+    }
+    const line = invoice.lineItems.find((l) => l.id === lineId);
+    if (!line) throw new NotFoundException('That fee is not on this invoice');
+    return { invoice, line };
+  }
+
+  /** Re-add the invoice from its lines after a line changed, and save the new total, balance and status. */
+  private async retotal(tx: Prisma.TransactionClient, invoiceId: string) {
+    const invoice = await tx.invoice.findUniqueOrThrow({ where: { id: invoiceId }, include: { lineItems: true } });
+    const total = this.decimal(fromCents(invoiceTotalCents(invoice.lineItems, invoice.discountAmount)));
+    const outstanding = Prisma.Decimal.max(total.minus(invoice.paidAmount), new Prisma.Decimal(0));
+    return tx.invoice.update({
+      where: { id: invoiceId },
+      data: {
+        totalAmount: total,
+        outstandingBalance: outstanding,
+        status: this.status(total, invoice.paidAmount, invoice.dueDate),
+      },
+      include: { lineItems: true, payments: true },
+    });
+  }
+
+  /**
+   * How much more can be taken off one line: what the line still owes, and never so much that the invoice total
+   * drops below what has already been paid. `ignoreCents` is the line's own current discount or waiver, which the
+   * new value replaces.
+   */
+  private lineRoom(invoice: { totalAmount: Prisma.Decimal; paidAmount: Prisma.Decimal }, line: Parameters<typeof lineNetCents>[0], ignoreCents: number): number {
+    const lineRoom = lineNetCents(line) + ignoreCents;
+    const invoiceRoom = toCents(invoice.totalAmount) - toCents(invoice.paidAmount) + ignoreCents;
+    return Math.max(0, Math.min(lineRoom, invoiceRoom));
+  }
+
+  /** Give a discount on one fee (for example 100,000 off tuition only). Replaces that fee's earlier discount; 0 removes it. */
+  async discountLine(invoiceId: string, lineId: string, discountAmount: string, reason: string, user: RequestUser) {
+    const { invoice, line } = await this.lineFor(invoiceId, lineId, user);
+    if (!reason?.trim()) throw new BadRequestException('A reason is required for a discount');
+    const wanted = toCents(discountAmount);
+    const room = this.lineRoom(invoice, line, toCents(line.discountAmount));
+    if (wanted < 0 || wanted > room) {
+      throw new BadRequestException(`The discount on ${line.feeCategoryName} can be at most ${fromCents(room).toLocaleString('en-US')}`);
+    }
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.invoiceLineItem.update({
+        where: { id: lineId },
+        data: { discountAmount: this.decimal(fromCents(wanted)), discountReason: wanted > 0 ? reason.trim() : null },
+      });
+      return this.retotal(tx, invoiceId);
+    });
+    await this.audit.log({
+      entityType: 'Invoice',
+      entityId: invoiceId,
+      action: FinancialAuditAction.INVOICE_LINE_DISCOUNTED,
+      performedById: user.id,
+      performedByRole: user.role,
+      previousValue: invoice,
+      newValue: updated,
+      metadata: { lineId, fee: line.feeCategoryName, discountAmount: fromCents(wanted), reason: reason.trim() },
+    });
+    await this.redis.del(`student-balance:${invoice.studentId}`);
+    await this.plans.refreshAfterChange(invoiceId, user);
+    return updated;
+  }
+
+  /** Write off what is still owed on one fee, even if the invoice is partly paid. restore=true brings the fee back. */
+  async waiveLine(invoiceId: string, lineId: string, reason: string | undefined, restore: boolean, user: RequestUser) {
+    const { invoice, line } = await this.lineFor(invoiceId, lineId, user);
+    let waivedCents = 0;
+    if (!restore) {
+      if (!reason?.trim()) throw new BadRequestException('A reason is required to waive a fee');
+      waivedCents = this.lineRoom(invoice, line, toCents(line.waivedAmount));
+      if (waivedCents <= toCents(line.waivedAmount)) {
+        throw new BadRequestException(`Nothing is left to waive on ${line.feeCategoryName}`);
+      }
+    }
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.invoiceLineItem.update({
+        where: { id: lineId },
+        data: restore
+          ? { waivedAmount: new Prisma.Decimal(0), waiverReason: null, waivedAt: null, waivedById: null }
+          : { waivedAmount: this.decimal(fromCents(waivedCents)), waiverReason: reason!.trim(), waivedAt: new Date(), waivedById: user.id },
+      });
+      return this.retotal(tx, invoiceId);
+    });
+    await this.audit.log({
+      entityType: 'Invoice',
+      entityId: invoiceId,
+      action: FinancialAuditAction.INVOICE_LINE_WAIVED,
+      performedById: user.id,
+      performedByRole: user.role,
+      previousValue: invoice,
+      newValue: updated,
+      metadata: { lineId, fee: line.feeCategoryName, waivedAmount: fromCents(waivedCents), restored: restore, reason: reason?.trim() ?? null },
+    });
+    await this.redis.del(`student-balance:${invoice.studentId}`);
+    await this.plans.refreshAfterChange(invoiceId, user);
+    return updated;
+  }
+
+  /**
+   * Remove invoices for good, together with their payments, receipts, approvals, plans and bank-ledger lines.
+   * Paid and part-paid invoices are removed too. Only invoices of the caller's school(s) are touched.
+   */
+  async deleteInvoices(dto: DeleteInvoicesDto, user: RequestUser) {
+    const where: Prisma.InvoiceWhereInput = { ...schoolScopeFilter(user) };
+    if (dto.scope === 'SELECTED') {
+      const ids = [...new Set((dto.invoiceIds ?? []).filter(Boolean))];
+      if (!ids.length) throw new BadRequestException('Choose the invoices to delete');
+      where.id = { in: ids };
+    } else {
+      if (dto.scope === 'STUDENT') {
+        if (!dto.studentId) throw new BadRequestException('Choose the student');
+        where.studentId = dto.studentId;
+      }
+      if (dto.scope === 'CLASS') {
+        const classId = classIdFilter(dto.classId);
+        if (!classId) throw new BadRequestException('Choose the class');
+        where.classId = classId;
+      }
+      if (dto.termId) where.termId = dto.termId;
+      if (dto.academicYearId) where.academicYearId = dto.academicYearId;
+    }
+
+    const invoices = await this.prisma.invoice.findMany({
+      where,
+      select: { id: true, invoiceNumber: true, studentId: true, schoolId: true, totalAmount: true, paidAmount: true, status: true },
+    });
+    if (!invoices.length) return { deleted: 0, payments: 0, receipts: 0 };
+
+    const invoiceIds = invoices.map((i) => i.id);
+    const counts = { deleted: 0, payments: 0, receipts: 0 };
+    // Big batches go in chunks so one transaction never grows too large.
+    for (let start = 0; start < invoiceIds.length; start += 500) {
+      const chunk = invoiceIds.slice(start, start + 500);
+      const result = await this.prisma.$transaction(async (tx) => {
+        const payments = await tx.payment.findMany({ where: { invoiceId: { in: chunk } }, select: { id: true } });
+        const paymentIds = payments.map((p) => p.id);
+        if (paymentIds.length) {
+          await tx.bankLedgerEntry.deleteMany({ where: { paymentId: { in: paymentIds } } });
+          await tx.manualPaymentApproval.deleteMany({ where: { paymentId: { in: paymentIds } } });
+        }
+        const receipts = await tx.receipt.deleteMany({ where: { OR: [{ invoiceId: { in: chunk } }, ...(paymentIds.length ? [{ paymentId: { in: paymentIds } }] : [])] } });
+        const removedPayments = await tx.payment.deleteMany({ where: { invoiceId: { in: chunk } } });
+        await tx.invoiceFeeRecalculation.deleteMany({ where: { invoiceId: { in: chunk } } });
+        await tx.invoiceInstallment.deleteMany({ where: { invoiceId: { in: chunk } } });
+        await tx.invoiceLineItem.deleteMany({ where: { invoiceId: { in: chunk } } });
+        const removed = await tx.invoice.deleteMany({ where: { id: { in: chunk } } });
+        return { deleted: removed.count, payments: removedPayments.count, receipts: receipts.count };
+      }, { timeout: 120_000 });
+      counts.deleted += result.deleted;
+      counts.payments += result.payments;
+      counts.receipts += result.receipts;
+    }
+
+    await this.prisma.financialAuditLog.createMany({
+      data: invoices.map((i) => ({
+        schoolId: i.schoolId,
+        entityType: 'Invoice',
+        entityId: i.id,
+        action: FinancialAuditAction.INVOICE_DELETED,
+        performedById: user.id,
+        performedByRole: user.role,
+        previousValue: { invoiceNumber: i.invoiceNumber, studentId: i.studentId, totalAmount: i.totalAmount.toString(), paidAmount: i.paidAmount.toString(), status: i.status },
+        metadata: { scope: dto.scope, classId: dto.classId ?? null, termId: dto.termId ?? null, academicYearId: dto.academicYearId ?? null },
+      })),
+    });
+    for (const studentId of new Set(invoices.map((i) => i.studentId))) {
+      await this.redis.del(`student-balance:${studentId}`);
+    }
+    await this.redis.delByPattern('analytics:finance:*').catch(() => undefined);
+    return counts;
   }
 
   /** Tell the student's guardian about this invoice again (the notification service delivers it by their preferred channels). */
