@@ -21,7 +21,7 @@ import { AuditService } from '../audit/audit.service';
 import { RabbitMqService } from '../rabbitmq/rabbitmq.service';
 import { RequestUser } from '../common/interfaces/request-user.interface';
 import { resolveSort } from '../common/helpers/sort.helper';
-import { schoolScopeFilter, assertSchoolInScope } from '../common/helpers/school-scope.helper';
+import { schoolScopeFilter, assertSchoolInScope, resolveWriteSchoolId } from '../common/helpers/school-scope.helper';
 import { ReceiptsService } from '../receipts/receipts.service';
 import { StudentClientService } from '../student-client/student-client.service';
 import { CreateManualPaymentDto } from './dto/create-manual-payment.dto';
@@ -60,20 +60,32 @@ export class PaymentsService {
     return timingSafeEqual(expected, received);
   }
 
-  private async applyPaymentToInvoice(paymentId: string, actor: RequestUser) {
+  private async applyPaymentToInvoice(paymentId: string, actor: RequestUser, approval?: { id: string; notes?: string }) {
     const payment = await this.prisma.payment.findUnique({ where: { id: paymentId } });
     if (!payment) throw new NotFoundException('Payment not found');
-    const bankLink = await this.prisma.$queryRawUnsafe<Array<{ bankAccountId: string | null }>>(
-      'SELECT "bankAccountId" FROM finance."Payment" WHERE id=$1',
-      payment.id,
-    );
-    const bankAccountId = bankLink[0]?.bankAccountId ?? null;
 
     // Atomic increment — prevents concurrent payments from corrupting the balance
     // via a read-modify-write race. The updated invoice is re-read for status computation.
-    const updatedInvoice = await this.prisma.$transaction(async (tx) => {
+    const { updatedInvoice, confirmedPayment } = await this.prisma.$transaction(async (tx) => {
+      const confirmedPayment = approval
+        ? await (async () => {
+            const claimed = await tx.manualPaymentApproval.updateMany({
+              where: { id: approval.id, paymentId, decision: null },
+              data: { decision: 'APPROVED', reviewedAt: new Date(), reviewedById: actor.id, ...(approval.notes?.trim() ? { notes: approval.notes.trim().slice(0, 500) } : {}) },
+            });
+            if (claimed.count !== 1) throw new ConflictException('This payment has already been reviewed');
+            return tx.payment.update({
+              where: { id: paymentId },
+              data: { status: PaymentStatus.CONFIRMED, approvalStatus: ApprovalStatus.APPROVED, confirmedAt: new Date(), confirmedById: actor.id },
+            });
+          })()
+        : payment;
       const invoice = await tx.invoice.findUnique({ where: { id: payment.invoiceId } });
       if (!invoice) throw new NotFoundException('Invoice not found');
+      if (approval) {
+        this.assertPayable(invoice);
+        if (payment.amount.gt(invoice.outstandingBalance)) throw new BadRequestException('This payment exceeds the invoice balance. Reject it or correct the amount.');
+      }
 
       const paidAmount = invoice.paidAmount.plus(payment.amount);
       // Money that already arrived (mobile money) can exceed what is owed; the balance floors at zero
@@ -88,27 +100,33 @@ export class PaymentsService {
         });
       }
 
-      return tx.invoice.update({
+      const updated = await tx.invoice.update({
         where: { id: invoice.id },
         data: { paidAmount, outstandingBalance: outstanding, status },
       });
-    });
 
-    // A confirmed bank transfer becomes a bank-subledger movement exactly once.
-    // It stays out of the ledger while it is awaiting approval.
-    if (payment.method === PaymentMethod.BANK_TRANSFER && bankAccountId) {
-      await this.prisma.$executeRawUnsafe(
-        'INSERT INTO finance."BankLedgerEntry" (id,"schoolId","bankAccountId","transactionDate",description,"referenceNumber",amount,source,"paymentId","isReconciled","createdById","createdAt") VALUES (gen_random_uuid()::text,$1,$2,$3,$4,$5,$6,\'PAYMENT\',$7,false,$8,NOW()) ON CONFLICT ("paymentId") DO NOTHING',
-        payment.schoolId,
-        bankAccountId,
-        payment.paidAt ?? new Date(),
-        `Student payment ${payment.paymentNumber}`,
-        payment.referenceNumber ?? payment.paymentNumber,
-        payment.amount,
-        payment.id,
-        actor.id,
-      );
-    }
+      // Approval and bank posting must succeed or fail together with the invoice update.
+      // The unique paymentId keeps a retry from adding a second bank movement.
+      const [bankLink] = payment.requiresApproval
+        ? await tx.$queryRawUnsafe<Array<{ bankAccountId: string | null }>>(
+            'SELECT "bankAccountId" FROM finance."Payment" WHERE id=$1', payment.id,
+          )
+        : [];
+      if (bankLink?.bankAccountId) {
+        await tx.$executeRawUnsafe(
+          'INSERT INTO finance."BankLedgerEntry" (id,"schoolId","bankAccountId","transactionDate",description,"referenceNumber",amount,source,"paymentId","isReconciled","createdById","createdAt") VALUES (gen_random_uuid()::text,$1,$2,$3,$4,$5,$6,\'PAYMENT\',$7,false,$8,NOW()) ON CONFLICT ("paymentId") DO NOTHING',
+          payment.schoolId,
+          bankLink.bankAccountId,
+          payment.paidAt,
+          payment.notes?.split('\n')[0] || `Student payment ${payment.paymentNumber}`,
+          payment.referenceNumber ?? payment.paymentNumber,
+          payment.amount,
+          payment.id,
+          actor.id,
+        );
+      }
+      return { updatedInvoice: updated, confirmedPayment };
+    });
 
     const receipt = await this.receiptsService.issueFromPayment(payment.id, actor);
 
@@ -128,7 +146,7 @@ export class PaymentsService {
       termId: updatedInvoice.termId,
     });
 
-    return { payment, receipt };
+    return { payment: confirmedPayment, receipt };
   }
 
   async mobileWebhook(input: {
@@ -211,20 +229,23 @@ export class PaymentsService {
   private async createManualPayment(dto: CreateManualPaymentDto, method: PaymentMethod, user: RequestUser) {
     const invoice = await this.prisma.invoice.findUnique({ where: { id: dto.invoiceId } });
     if (!invoice) throw new NotFoundException('Invoice not found');
-    assertSchoolInScope(user, invoice.schoolId ?? null);
+    resolveWriteSchoolId(user, invoice.schoolId);
     this.assertPayable(invoice);
 
     const amount = this.decimal(dto.amount);
     if (!amount.gt(0)) throw new BadRequestException('Payment amount must be greater than zero');
 
-    if (method === PaymentMethod.BANK_TRANSFER) {
-      if (!dto.bankAccountId) throw new BadRequestException('Select the receiving bank account');
-      const bankAccounts = await this.prisma.$queryRawUnsafe<any[]>(
-        'SELECT id FROM finance."BankAccount" WHERE id=$1 AND "schoolId"=$2 AND status=\'ACTIVE\'',
-        dto.bankAccountId,
-        invoice.schoolId,
-      );
-      if (!bankAccounts.length) throw new BadRequestException('The selected bank account is not active for this school');
+    if (!dto.paidAt || Number.isNaN(new Date(dto.paidAt).getTime())) throw new BadRequestException('Enter a valid payment date');
+    const narration = dto.narration?.trim();
+    if (!narration) throw new BadRequestException('Enter a payment narration');
+    if (!dto.bankAccountId) throw new BadRequestException('Select the receiving bank account');
+    const bankAccounts = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
+      'SELECT id FROM finance."BankAccount" WHERE id=$1 AND "schoolId"=$2 AND status=\'ACTIVE\'',
+      dto.bankAccountId,
+      invoice.schoolId,
+    );
+    if (!bankAccounts.length || !invoice.schoolId) {
+      throw new BadRequestException('The selected bank account is not active for this school');
     }
 
     // Payments waiting for approval already earmark part of the balance.
@@ -252,39 +273,39 @@ export class PaymentsService {
       if (duplicate) throw new ConflictException(`Reference ${dto.referenceNumber.trim()} was already recorded (${duplicate.paymentNumber})`);
     }
 
-    const payment = await this.prisma.payment.create({
-      data: {
-        paymentNumber: await this.numberService.paymentNumber((invoice as any).schoolId ?? null),
-        invoiceId: invoice.id,
-        schoolId: invoice.schoolId ?? null,
-        studentId: invoice.studentId,
-        amount,
-        method,
-        status: PaymentStatus.PENDING,
-        referenceNumber: dto.referenceNumber?.trim() || undefined,
-        payerName: dto.payerName,
-        payerPhone: dto.payerPhone,
-        paidAt: dto.paidAt ? new Date(dto.paidAt) : new Date(),
-        notes: dto.notes,
-        requiresApproval: true,
-        approvalStatus: ApprovalStatus.PENDING_APPROVAL,
-      },
-    });
-
-    if (method === PaymentMethod.BANK_TRANSFER && dto.bankAccountId) {
-      await this.prisma.$executeRawUnsafe(
+    const paymentNumber = await this.numberService.paymentNumber(invoice.schoolId);
+    const payment = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.payment.create({
+        data: {
+          paymentNumber,
+          invoiceId: invoice.id,
+          schoolId: invoice.schoolId ?? null,
+          studentId: invoice.studentId,
+          amount,
+          method,
+          status: PaymentStatus.PENDING,
+          referenceNumber: dto.referenceNumber?.trim() || undefined,
+          payerName: dto.payerName,
+          payerPhone: dto.payerPhone,
+          paidAt: new Date(dto.paidAt),
+          // First line is the required bank-statement narration. Optional notes stay below it.
+          notes: [narration, dto.notes?.trim()].filter(Boolean).join('\n'),
+          requiresApproval: true,
+          approvalStatus: ApprovalStatus.PENDING_APPROVAL,
+        },
+      });
+      await tx.$executeRawUnsafe(
         'UPDATE finance."Payment" SET "bankAccountId"=$1 WHERE id=$2',
-        dto.bankAccountId,
-        payment.id,
+        dto.bankAccountId, created.id,
       );
-    }
-
-    await this.prisma.manualPaymentApproval.create({
-      data: {
-        paymentId: payment.id,
-        requestedById: user.id,
-        supportingDocumentUrl: dto.supportingDocumentUrl,
-      },
+      await tx.manualPaymentApproval.create({
+        data: {
+          paymentId: created.id,
+          requestedById: user.id,
+          supportingDocumentUrl: dto.supportingDocumentUrl,
+        },
+      });
+      return { ...created, bankAccountId: dto.bankAccountId };
     });
 
     await this.audit.log({
@@ -560,22 +581,7 @@ export class PaymentsService {
       );
     }
 
-    await this.prisma.manualPaymentApproval.update({
-      where: { id: approvalId },
-      data: { decision: 'APPROVED', reviewedAt: new Date(), reviewedById: user.id, ...(notes?.trim() ? { notes: notes.trim().slice(0, 500) } : {}) },
-    });
-
-    const payment = await this.prisma.payment.update({
-      where: { id: approval.paymentId },
-      data: {
-        status: PaymentStatus.CONFIRMED,
-        approvalStatus: ApprovalStatus.APPROVED,
-        confirmedAt: new Date(),
-        confirmedById: user.id,
-      },
-    });
-
-    await this.applyPaymentToInvoice(payment.id, user);
+    const { payment } = await this.applyPaymentToInvoice(approval.paymentId, user, { id: approvalId, notes });
 
     await this.audit.log({
       entityType: 'ManualPaymentApproval',

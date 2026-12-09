@@ -5590,7 +5590,8 @@ export function SystemAuditPage() {
   );
 }
 
-function toLabel(s: string): string {
+function toLabel(s: unknown): string {
+  if (typeof s !== 'string') return '';
   return s.split('_').map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
 }
 

@@ -1,4 +1,4 @@
-import { IsNotEmpty, IsNumberString, IsOptional, IsString } from 'class-validator';
+import { IsDateString, IsNotEmpty, IsNumberString, IsOptional, IsString } from 'class-validator';
 
 export class CreateManualPaymentDto {
   @IsString()
@@ -20,10 +20,13 @@ export class CreateManualPaymentDto {
   @IsString()
   payerPhone?: string;
 
-  // Optional: a cash payment recorded at the counter defaults to "now".
-  @IsOptional()
+  @IsDateString()
+  @IsNotEmpty()
+  paidAt!: string;
+
   @IsString()
-  paidAt?: string;
+  @IsNotEmpty()
+  narration!: string;
 
   @IsOptional()
   @IsString()
@@ -33,8 +36,8 @@ export class CreateManualPaymentDto {
   @IsString()
   supportingDocumentUrl?: string;
 
-  /** Required for bank transfers so the receipt is posted to the correct bank subledger. */
-  @IsOptional()
+  /** Required for every manually recorded payment so it can be reconciled. */
   @IsString()
-  bankAccountId?: string;
+  @IsNotEmpty()
+  bankAccountId!: string;
 }

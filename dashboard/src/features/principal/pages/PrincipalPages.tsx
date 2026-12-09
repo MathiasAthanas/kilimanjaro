@@ -39,6 +39,7 @@ import { api } from '../../../lib/api/client';
 import { arrayFromApi, payloadOf } from '../../../lib/api/response';
 import { Badge } from '../../../components/common/Badge';
 import { Button } from '../../../components/common/Button';
+import { ReportCardOverview } from '../../../components/reports/ReportWorkflowDialog';
 import type {
   DisciplineIncident,
   MarkRow,
@@ -2305,6 +2306,16 @@ export function PrincipalExportsPage() {
     ['Published Results Summary PDF',  'Class-level results summary for published terms.'],
   ] as const;
 
+  const overviewRows = (title: string) => {
+    if (title === 'Decision Audit CSV') return audit.map((row) => ({ date: row.date, decision: row.decision, entity: row.entity }));
+    if (title === 'Performance Alerts CSV') return students
+      .filter((row) => !['NORMAL', 'IMPROVING', 'CLEAR'].includes(row.alertStatus.toUpperCase()))
+      .map((row) => ({ student: row.name, className: row.className, status: row.alertStatus }));
+    if (title === 'Discipline Report PDF') return incidents.map((row) => ({ category: row.category, severity: row.severity, status: row.status }));
+    if (title === 'Staff Overview CSV') return staff.map((row) => ({ name: row.name, role: row.role, department: row.department }));
+    return [];
+  };
+
   const handleExport = async (title: string, filters: PrincipalReportFilters = {}) => {
     if (title.endsWith(' CSV')) {
       if (title === 'Decision Audit CSV') {
@@ -2410,7 +2421,7 @@ export function PrincipalExportsPage() {
           <div key={title} className="rounded-2xl border border-ks-line bg-white p-5 shadow-sm">
             <Download className="h-5 w-5 text-ks-blue" />
             <h3 className="mt-3 font-display text-base font-black text-ks-navy">{title}</h3>
-            <p className="mt-1 grow text-xs font-semibold text-ks-muted">{detail}</p>
+            <ReportCardOverview description={detail} rows={overviewRows(title)} />
             <div className="mt-4 flex gap-2"><Button variant="secondary" className="flex-1 rounded-xl text-sm" onClick={() => setRequest({ title, intent: 'view' })}>View</Button><Button className="flex-1 rounded-xl bg-ks-navy text-sm" disabled={generating === title} onClick={() => setRequest({ title, intent: 'download' })}><Download className="h-3.5 w-3.5" /> {generating === title ? loadingLabel : 'Download'}</Button></div>
           </div>
         ))}

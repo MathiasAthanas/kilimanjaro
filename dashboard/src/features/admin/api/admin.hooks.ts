@@ -153,25 +153,27 @@ function toAdminStudents(value: unknown) {
   });
 }
 
-function toAuditEvents(value: unknown) {
-  const direct = arrayFromApi(value, ['items', 'events']);
-  if (direct.length) return direct;
+export function toAuditEvents(value: unknown) {
   const payload = value as Record<string, unknown> | undefined;
-  const streams = arrayFromApi(payload, ['auditStreams']);
-  const streamEvents = streams.flatMap((stream) => arrayFromApi((stream as Record<string, unknown>).items));
-  const financeEvents = arrayFromApi(payload, ['financeAudit']);
-  const notificationEvents = arrayFromApi(payload, ['notificationLogs']);
-  return [...streamEvents, ...financeEvents, ...notificationEvents].slice(0, 30).map((raw, index) => {
-    const event = raw as Record<string, unknown>;
+  const direct = Array.isArray(value) ? value
+    : Array.isArray(payload?.events) ? payload.events
+    : Array.isArray(payload?.items) ? payload.items : [];
+  const streams = arrayFromApi(payload?.auditStreams);
+  const streamEvents = streams.flatMap((stream) => arrayFromApi((stream as Record<string, unknown>)?.items));
+  const financeEvents = arrayFromApi(payload?.financeAudit);
+  const notificationEvents = arrayFromApi(payload?.notificationLogs);
+  const records = direct.length ? direct : [...streamEvents, ...financeEvents, ...notificationEvents].slice(0, 30);
+  return records.filter((raw): raw is Record<string, unknown> => raw !== null && typeof raw === 'object' && !Array.isArray(raw)).map((event, index) => {
+    const label = (...values: unknown[]) => values.find((item): item is string => typeof item === 'string' && item.trim().length > 0);
+    const details = event.payload && typeof event.payload === 'object' ? event.payload as Record<string, unknown> : event;
     return {
+      ...event,
       id: String(event.id ?? `${event.action ?? event.eventType ?? 'audit'}-${index}`),
-      time: [event.createdAt, event.updatedAt, event.deliveredAt]
-        .find((v): v is string => typeof v === 'string' && v.length > 0)
-        ?? new Date().toISOString(),
-      actor: String(event.performedByRole ?? event.recipientRole ?? event.sourceService ?? 'System'),
-      action: String(event.action ?? event.eventType ?? event.subject ?? 'System Event'),
-      entity: String(event.entityType ?? event.channel ?? event.recipientEmail ?? 'System'),
-      payload: event,
+      time: label(event.time, event.createdAt, event.updatedAt, event.deliveredAt) ?? '',
+      actor: label(event.actor, event.actorRole, event.performedByRole, event.recipientRole, event.sourceService) ?? 'System',
+      action: label(event.action, event.eventType, event.subject) ?? 'System Event',
+      entity: label(event.entity, event.entityType, event.channel, event.recipientEmail) ?? 'System',
+      payload: details,
     };
   });
 }

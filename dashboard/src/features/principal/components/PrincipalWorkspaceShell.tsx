@@ -23,6 +23,7 @@ import { NavLink, useNavigate } from 'react-router-dom';
 import { Badge } from '../../../components/common/Badge';
 import { SortHeader, type TableSort } from '../../../components/common/table';
 import { Button } from '../../../components/common/Button';
+import { ReportCardOverview } from '../../../components/reports/ReportWorkflowDialog';
 import { toast } from '../../../lib/toast';
 import type { DisciplineIncident, PrincipalAssessment, PrincipalMetric, SchoolHealth, Urgency } from '../types/principal.types';
 import { canLockMarks, canPublishResults, selectedClassLabel } from '../utils/principalDecision';
@@ -971,7 +972,7 @@ export function FancyReportTile({ title, detail, onGenerate, onView, loading = f
       <PieChart className="pointer-events-none absolute -right-4 -top-4 h-24 w-24 text-ks-gold/10" />
       <Download className="h-6 w-6 text-ks-gold" />
       <h3 className="mt-4 font-display text-lg font-black text-ks-navy">{title}</h3>
-      <p className="mt-2 text-sm font-semibold text-ks-muted">{detail}</p>
+      <ReportCardOverview description={detail} />
       <div className="mt-5 flex gap-2">
         {onView && <Button variant="secondary" className="rounded-xl text-xs" onClick={onView}>View</Button>}
         <Button className="rounded-xl text-xs" onClick={onGenerate} disabled={loading}>

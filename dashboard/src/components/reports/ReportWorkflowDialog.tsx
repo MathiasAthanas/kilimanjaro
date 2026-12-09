@@ -31,7 +31,41 @@ type ReportWorkflowProps = {
   disabled?: boolean;
   busy?: boolean;
   compact?: boolean;
+  /** Description of the report's contents when its rows are loaded only on request. */
+  overview?: string;
 };
+
+const REPORT_METADATA_FIELDS = new Set(['id', 'report', 'type', 'scope', 'role', 'status', 'requestedBy', 'created', 'createdAt', 'completedAt', 'generatedAt']);
+
+/** Summarize data available on the card without counting generated file jobs as report records. */
+export function ReportCardOverview({ description, rows = [], overview, deferred = false }: {
+  description?: string;
+  rows?: ReportPreviewRow[];
+  overview?: string;
+  deferred?: boolean;
+}) {
+  const fields = [...new Set(rows.flatMap((row) => Object.keys(row)))].filter((field) => field !== 'id');
+  const schoolSelectionOnly = fields.includes('schoolId') && fields.every((field) => REPORT_METADATA_FIELDS.has(field) || field === 'schoolId' || field === 'school');
+  const hasReportRows = rows.length > 0 && !schoolSelectionOnly && fields.some((field) => !REPORT_METADATA_FIELDS.has(field));
+  const visibleFields = fields.filter((field) => !REPORT_METADATA_FIELDS.has(field)).slice(0, 3);
+  const context = overview || description;
+  const statuses = hasReportRows ? [...new Set(rows.map((row) => row.status).filter((status): status is string => typeof status === 'string' && Boolean(status)))].slice(0, 3) : [];
+  return (
+    <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 text-left" aria-label="Report overview">
+      <p className="text-[10px] font-black uppercase tracking-wider text-slate-500">Report overview</p>
+      {context && <p className="mt-1 text-xs font-semibold leading-relaxed text-slate-700">{context}</p>}
+      {hasReportRows && (
+        <p className="mt-1.5 text-xs font-bold text-slate-600">
+          {rows.length.toLocaleString('en-US')} {rows.length === 1 ? 'record' : 'records'} currently available
+          {visibleFields.length > 0 ? ` · ${visibleFields.map((field) => field.replace(/([a-z])([A-Z])/g, '$1 $2').replaceAll('_', ' ')).join(', ')}` : ''}
+        </p>
+      )}
+      {statuses.length > 0 && <p className="mt-1 text-[11px] font-medium text-slate-600">By status: {statuses.map((status) => `${status} ${rows.filter((row) => row.status === status).length}`).join(' · ')}</p>}
+      {!hasReportRows && !context && <p className="mt-1 text-xs font-semibold text-slate-600">The report contents are available after you select filters and open the preview.</p>}
+      {deferred && <p className="mt-1 text-[11px] font-medium text-slate-500">Choose filters to load the current report data.</p>}
+    </div>
+  );
+}
 
 /** Nested values (objects, arrays) are shown as compact JSON instead of "[object Object]". */
 function cellText(value: unknown): string {
@@ -95,6 +129,7 @@ export function ReportWorkflow({
   disabled = false,
   busy = false,
   compact = false,
+  overview,
 }: ReportWorkflowProps) {
   const [stage, setStage] = useState<'closed' | 'request' | 'preview'>('closed');
   const [filters, setFilters] = useState<Record<string, string>>({});
@@ -135,6 +170,7 @@ export function ReportWorkflow({
 
   return (
     <>
+      <ReportCardOverview description={description} rows={rows} overview={overview} deferred={Boolean(loadRows)} />
       <div className={`flex gap-2 ${compact ? '' : 'mt-4'}`}>
         <Button type="button" variant="secondary" className="flex-1 rounded-xl" disabled={disabled || busy} onClick={open}>
           <Eye className="h-4 w-4" /> View
